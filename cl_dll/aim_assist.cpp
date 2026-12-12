@@ -40,6 +40,9 @@ cvar_t *c_visible;     // 1 = require line of sight
 cvar_t *c_trigger;     // 1 = only assist while the attack button is held
 cvar_t *c_silent;      // 1 = change only the usercmd, not the view
 cvar_t *c_recoil;      // 0..2, share of the server recoil punch to cancel
+cvar_t *c_near_dist;   // units; targets closer than this get the near settings, 0 = off
+cvar_t *c_near_height; // aim_height used at close range (upper/middle torso)
+cvar_t *c_near_speed;  // 0..1, multiplier on aim_speed at close range
 cvar_t *c_friction;    // 1 = touch friction on
 cvar_t *c_friction_fov;
 cvar_t *c_friction_min;
@@ -60,6 +63,7 @@ struct Candidate
 	int index;
 	float angles[3];
 	float distance;  // angular distance from the crosshair, degrees
+	float farBlend;  // 0 = close range settings, 1 = normal settings
 };
 
 bool GetEyePosition( cl_entity_t *me, float out[3] )
@@ -82,7 +86,7 @@ bool IsVisible( const float eye[3], const float point[3], int targetIndex )
 }
 
 // Decides whether ent is a usable target and computes the point to aim at.
-bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, float aimHeight, bool teamCheck, float point[3] )
+bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, const float eye[3], float farHeight, bool teamCheck, float point[3], float &farBlend )
 {
 	if( !ent || ent == me || ent->index == me->index )
 		return false;
@@ -106,6 +110,20 @@ bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, float aimHe
 			return false; // unassigned or spectator
 		if( myTeam == theirTeam )
 			return false;
+	}
+
+	// Blend from the near height to the normal height over a band after near_dist,
+	// so the aim point does not jump when an enemy crosses the distance.
+	const float nearDist = Cv( c_near_dist, 0.0f );
+	farBlend = 1.0f;
+	float aimHeight = farHeight;
+	if( nearDist > 0.0f )
+	{
+		const float dx = ent->origin[0] - eye[0], dy = ent->origin[1] - eye[1], dz = ent->origin[2] - eye[2];
+		const float d = std::sqrt( dx * dx + dy * dy + dz * dz );
+		farBlend = AimMath::Clamp( ( d - nearDist ) / ( nearDist * 0.5f ), 0.0f, 1.0f );
+		const float nearHeight = AimMath::Clamp( Cv( c_near_height, 0.55f ), 0.0f, 1.0f );
+		aimHeight = nearHeight + ( farHeight - nearHeight ) * farBlend;
 	}
 
 	float zMin = ent->curstate.mins[2];
@@ -141,7 +159,8 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 			break;
 
 		float point[3];
-		if( !GetAimPoint( me, ent, maxClients, aimHeight, teamCheck, point ) )
+		float farBlend = 1.0f;
+		if( !GetAimPoint( me, ent, maxClients, eye, aimHeight, teamCheck, point, farBlend ) )
 			continue;
 
 		if( range > 0.0f )
@@ -165,6 +184,7 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 		best.angles[1] = angles[1];
 		best.angles[2] = angles[2];
 		best.distance = dist;
+		best.farBlend = farBlend;
 		found = true;
 	}
 	return found;
@@ -224,7 +244,10 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3] )
 		return true;
 	}
 
-	const float rate = Cv( c_speed, 12.0f );
+	// Close range: weaker pull, so the player keeps control of fast fights.
+	const float nearSpeed = AimMath::Clamp( Cv( c_near_speed, 0.5f ), 0.0f, 1.0f );
+	const float speedMul = nearSpeed + ( 1.0f - nearSpeed ) * best.farBlend;
+	const float rate = Cv( c_speed, 12.0f ) * speedMul;
 	const float factor = AimMath::SmoothFactor( rate, frametime );
 	float out[3];
 	AimMath::StepToward( viewAngles, want, factor, Cv( c_maxstep, 0.0f ), out );
@@ -247,6 +270,9 @@ void AimAssist_Init()
 	c_trigger = CVAR_CREATE( "aim_trigger", "1", FCVAR_ARCHIVE );
 	c_silent = CVAR_CREATE( "aim_silent", "0", FCVAR_ARCHIVE );
 	c_recoil = CVAR_CREATE( "aim_recoil", "1", FCVAR_ARCHIVE );
+	c_near_dist = CVAR_CREATE( "aim_near_dist", "0", FCVAR_ARCHIVE );
+	c_near_height = CVAR_CREATE( "aim_near_height", "0.55", FCVAR_ARCHIVE );
+	c_near_speed = CVAR_CREATE( "aim_near_speed", "0.5", FCVAR_ARCHIVE );
 	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
 	c_friction_fov = CVAR_CREATE( "aim_friction_fov", "12", FCVAR_ARCHIVE );
 	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.35", FCVAR_ARCHIVE );
