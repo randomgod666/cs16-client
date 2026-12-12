@@ -34,6 +34,7 @@
 #include "kbutton.h"
 #include "input.h"
 #include "com_weapons.h"
+#include "aim_assist.h"
 
 #ifndef M_PI
 #define M_PI		3.14159265358979323846	// matches value in gcc v2 math.h
@@ -903,7 +904,9 @@ void V_CalcNormalRefdef ( struct ref_params_s *pparams )
 	// Don't allow viewmodel, if we are in sniper scope
 	if( gHUD.m_iFOV <= 40 )
 		view->model = NULL;
-
+	
+	AimAssist_SetPunch( (float *)pparams->punchangle );
+	
 	// Add in the punchangle, if any
 	pparams->viewangles = pparams->viewangles + pparams->punchangle;
 
