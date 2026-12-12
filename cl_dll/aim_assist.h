@@ -15,4 +15,4 @@ void AimAssist_PostCreateMove( float frametime, int active, struct usercmd_s *cm
 
 // Multiplier for touch look deltas, 1.0 when no friction applies.
 // Use in FWGSInput::IN_ClientLookEvent (input_xash3d.cpp).
-float AimAssist_LookScale();
+float AimAssist_LookScale();_
