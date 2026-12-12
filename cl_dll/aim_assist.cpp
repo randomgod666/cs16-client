@@ -39,11 +39,16 @@ cvar_t *c_teamcheck;   // 1 = only enemy team, 0 = anyone alive
 cvar_t *c_visible;     // 1 = require line of sight
 cvar_t *c_trigger;     // 1 = only assist while the attack button is held
 cvar_t *c_silent;      // 1 = change only the usercmd, not the view
+cvar_t *c_recoil;      // 0..2, share of the server recoil punch to cancel
 cvar_t *c_friction;    // 1 = touch friction on
 cvar_t *c_friction_fov;
 cvar_t *c_friction_min;
 
 float g_lookScale = 1.0f;
+
+// Server recoil punch in degrees [pitch, yaw, roll], refreshed every rendered frame.
+// Bullets leave along view angles + punch (weapon code: v_angle + punchangle).
+float g_punch[3] = { 0.0f, 0.0f, 0.0f };
 
 float Cv( const cvar_t *c, float fallback )
 {
@@ -121,7 +126,7 @@ bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, float aimHe
 bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles[3], float scanFov, Candidate &best )
 {
 	const int maxClients = gEngfuncs.GetMaxClients();
-	const float aimHeight = AimMath::Clamp( Cv( c_height, 0.85f ), 0.0f, 1.0f );
+	const float aimHeight = AimMath::Clamp( Cv( c_height, 0.75f ), 0.0f, 1.0f );
 	const bool teamCheck = Cv( c_teamcheck, 1.0f ) != 0.0f;
 	const bool needVisible = Cv( c_visible, 1.0f ) != 0.0f;
 	const float range = Cv( c_range, 0.0f );
@@ -190,8 +195,11 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3] )
 	if( scanFov <= 0.0f )
 		return false;
 
+	// What the player actually sees: command angles plus the recoil punch.
+	const float crosshair[3] = { viewAngles[0] + g_punch[0], AimMath::NormalizeAngle( viewAngles[1] + g_punch[1] ), 0.0f };
+
 	Candidate best;
-	if( !FindBestTarget( me, eye, viewAngles, scanFov, best ) )
+	if( !FindBestTarget( me, eye, crosshair, scanFov, best ) )
 		return false;
 
 	if( friction )
@@ -202,17 +210,24 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3] )
 	if( Cv( c_trigger, 1.0f ) != 0.0f && !( buttons & IN_ATTACK ) )
 		return false;
 
+	// Bullets go along command angles + punch, so aim the command at target - punch.
+	const float recoil = AimMath::Clamp( Cv( c_recoil, 1.0f ), 0.0f, 2.0f );
+	float want[3] = {
+		best.angles[0] - g_punch[0] * recoil,
+		AimMath::NormalizeAngle( best.angles[1] - g_punch[1] * recoil ),
+		best.angles[2] };
+
 	if( mode == 2 )
 	{
-		viewAngles[0] = AimMath::Clamp( best.angles[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
-		viewAngles[1] = AimMath::NormalizeAngle( best.angles[1] );
+		viewAngles[0] = AimMath::Clamp( want[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
+		viewAngles[1] = want[1];
 		return true;
 	}
 
 	const float rate = Cv( c_speed, 12.0f );
 	const float factor = AimMath::SmoothFactor( rate, frametime );
 	float out[3];
-	AimMath::StepToward( viewAngles, best.angles, factor, Cv( c_maxstep, 0.0f ), out );
+	AimMath::StepToward( viewAngles, want, factor, Cv( c_maxstep, 0.0f ), out );
 	viewAngles[0] = out[0];
 	viewAngles[1] = out[1];
 	return true;
@@ -226,11 +241,12 @@ void AimAssist_Init()
 	c_range = CVAR_CREATE( "aim_range", "0", FCVAR_ARCHIVE );
 	c_speed = CVAR_CREATE( "aim_speed", "12", FCVAR_ARCHIVE );
 	c_maxstep = CVAR_CREATE( "aim_maxstep", "0", FCVAR_ARCHIVE );
-	c_height = CVAR_CREATE( "aim_height", "0.85", FCVAR_ARCHIVE );
+	c_height = CVAR_CREATE( "aim_height", "0.75", FCVAR_ARCHIVE );
 	c_teamcheck = CVAR_CREATE( "aim_teamcheck", "1", FCVAR_ARCHIVE );
 	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
 	c_trigger = CVAR_CREATE( "aim_trigger", "1", FCVAR_ARCHIVE );
 	c_silent = CVAR_CREATE( "aim_silent", "0", FCVAR_ARCHIVE );
+	c_recoil = CVAR_CREATE( "aim_recoil", "1", FCVAR_ARCHIVE );
 	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
 	c_friction_fov = CVAR_CREATE( "aim_friction_fov", "12", FCVAR_ARCHIVE );
 	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.35", FCVAR_ARCHIVE );
@@ -265,6 +281,15 @@ void AimAssist_PostCreateMove( float frametime, int active, usercmd_s *cmd )
 	cmdAngles[0] = aimed[0];
 	cmdAngles[1] = aimed[1];
 	cmdAngles[2] = aimed[2];
+}
+
+void AimAssist_SetPunch( const float *punchangle )
+{
+	for( int i = 0; i < 3; i++ )
+	{
+		const float v = punchangle ? punchangle[i] : 0.0f;
+		g_punch[i] = std::isfinite( v ) ? AimMath::Clamp( v, -45.0f, 45.0f ) : 0.0f;
+	}
 }
 
 float AimAssist_LookScale()
