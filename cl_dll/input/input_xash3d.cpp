@@ -4,6 +4,7 @@
 #include "kbutton.h"
 #include "keydefs.h"
 #include "input.h"
+#include "aim_assist.h"
 
 #define	PITCH	0
 #define	YAW		1
@@ -128,8 +129,9 @@ void IN_ClientMoveEvent( float forwardmove, float sidemove )
 
 void IN_ClientLookEvent( float relyaw, float relpitch )
 {
-	rel_yaw += relyaw;
-	rel_pitch += relpitch;
+		const float scale = AimAssist_LookScale();
+	rel_yaw += relyaw * scale;
+	rel_pitch += relpitch * scale;
 }
 
 // Rotate camera and add move values to usercmd
