@@ -11,6 +11,8 @@
 #include "pm_defs.h"
 #include "event_api.h"
 #include "usercmd.h"
+#include "triangleapi.h"
+#include <cstdio>
 
 #include "aim_math.h"
 #include "aim_assist.h"
@@ -43,11 +45,20 @@ cvar_t *c_recoil;      // 0..2, share of the server recoil punch to cancel
 cvar_t *c_near_dist;   // units; targets closer than this get the near settings, 0 = off
 cvar_t *c_near_height; // aim_height used at close range (upper/middle torso)
 cvar_t *c_near_speed;  // 0..1, multiplier on aim_speed at close range
+cvar_t *c_esp;         // 1 = draw boxes on players
+cvar_t *c_esp_name;    // 1 = draw names
+cvar_t *c_esp_dist;    // 1 = draw distance
+cvar_t *c_esp_team;    // 1 = also draw teammates
+cvar_t *c_esp_range;   // max distance, 0 = unlimited
 cvar_t *c_friction;    // 1 = touch friction on
 cvar_t *c_friction_fov;
 cvar_t *c_friction_min;
 
 float g_lookScale = 1.0f;
+
+// Recoil cancel currently added to the player's view (pitch, yaw). It is removed again
+// before the next smoothing step, so it never piles up and never lags behind the kick.
+float g_viewOff[2] = { 0.0f, 0.0f };
 
 // Server recoil punch in degrees [pitch, yaw, roll], refreshed every rendered frame.
 // Bullets leave along view angles + punch (weapon code: v_angle + punchangle).
@@ -191,9 +202,13 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 }
 
 // Computes the new view angles. Returns true if viewAngles was changed.
-bool ComputeAim( float frametime, int buttons, float viewAngles[3] )
+// viewAngles is the player's own aim without our recoil cancel; seen is what the player
+// actually looks at (view + our cancel). recoilOff receives the new recoil cancel to add on top.
+bool ComputeAim( float frametime, int buttons, float viewAngles[3], const float seen[3], float recoilOff[2] )
 {
 	g_lookScale = 1.0f;
+	recoilOff[0] = 0.0f;
+	recoilOff[1] = 0.0f;
 
 	const int mode = (int)Cv( c_mode, 0.0f );
 	const bool friction = Cv( c_friction, 0.0f ) != 0.0f;
@@ -216,7 +231,7 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3] )
 		return false;
 
 	// What the player actually sees: command angles plus the recoil punch.
-	const float crosshair[3] = { viewAngles[0] + g_punch[0], AimMath::NormalizeAngle( viewAngles[1] + g_punch[1] ), 0.0f };
+	const float crosshair[3] = { seen[0] + g_punch[0], AimMath::NormalizeAngle( seen[1] + g_punch[1] ), 0.0f };
 
 	Candidate best;
 	if( !FindBestTarget( me, eye, crosshair, scanFov, best ) )
@@ -230,17 +245,16 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3] )
 	if( Cv( c_trigger, 1.0f ) != 0.0f && !( buttons & IN_ATTACK ) )
 		return false;
 
-	// Bullets go along command angles + punch, so aim the command at target - punch.
+	// Bullets and the screen centre both go along view + punch. The view follows the target
+	// (smoothed), while the recoil cancel is added on top in full every frame.
 	const float recoil = AimMath::Clamp( Cv( c_recoil, 1.0f ), 0.0f, 2.0f );
-	float want[3] = {
-		best.angles[0] - g_punch[0] * recoil,
-		AimMath::NormalizeAngle( best.angles[1] - g_punch[1] * recoil ),
-		best.angles[2] };
+	recoilOff[0] = -g_punch[0] * recoil;
+	recoilOff[1] = -g_punch[1] * recoil;
 
 	if( mode == 2 )
 	{
-		viewAngles[0] = AimMath::Clamp( want[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
-		viewAngles[1] = want[1];
+		viewAngles[0] = AimMath::Clamp( best.angles[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
+		viewAngles[1] = best.angles[1];
 		return true;
 	}
 
@@ -250,7 +264,7 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3] )
 	const float rate = Cv( c_speed, 12.0f ) * speedMul;
 	const float factor = AimMath::SmoothFactor( rate, frametime );
 	float out[3];
-	AimMath::StepToward( viewAngles, want, factor, Cv( c_maxstep, 0.0f ), out );
+	AimMath::StepToward( viewAngles, best.angles, factor, Cv( c_maxstep, 0.0f ), out );
 	viewAngles[0] = out[0];
 	viewAngles[1] = out[1];
 	return true;
@@ -273,6 +287,11 @@ void AimAssist_Init()
 	c_near_dist = CVAR_CREATE( "aim_near_dist", "0", FCVAR_ARCHIVE );
 	c_near_height = CVAR_CREATE( "aim_near_height", "0.55", FCVAR_ARCHIVE );
 	c_near_speed = CVAR_CREATE( "aim_near_speed", "0.5", FCVAR_ARCHIVE );
+	c_esp = CVAR_CREATE( "esp", "0", FCVAR_ARCHIVE );
+	c_esp_name = CVAR_CREATE( "esp_name", "1", FCVAR_ARCHIVE );
+	c_esp_dist = CVAR_CREATE( "esp_dist", "1", FCVAR_ARCHIVE );
+	c_esp_team = CVAR_CREATE( "esp_team", "0", FCVAR_ARCHIVE );
+	c_esp_range = CVAR_CREATE( "esp_range", "0", FCVAR_ARCHIVE );
 	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
 	c_friction_fov = CVAR_CREATE( "aim_friction_fov", "12", FCVAR_ARCHIVE );
 	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.35", FCVAR_ARCHIVE );
@@ -282,31 +301,73 @@ void AimAssist_PostCreateMove( float frametime, int active, usercmd_s *cmd )
 {
 	g_lookScale = 1.0f;
 	if( !active || !cmd || CL_IsDead() || g_iUser1 )
+	{
+		g_viewOff[0] = g_viewOff[1] = 0.0f;
 		return;
+	}
 
 	float *cmdAngles = (float *)cmd->viewangles;
 	const float original[3] = { cmdAngles[0], cmdAngles[1], cmdAngles[2] };
-	float aimed[3] = { original[0], original[1], original[2] };
+	const bool silent = Cv( c_silent, 0.0f ) != 0.0f;
 
-	if( !ComputeAim( frametime, cmd->buttons, aimed ) )
+	// Take our previous recoil cancel back out, to get the player's own aim.
+	float base[3] = { original[0], original[1], original[2] };
+	if( !silent )
+	{
+		base[0] -= g_viewOff[0];
+		base[1] = AimMath::NormalizeAngle( base[1] - g_viewOff[1] );
+	}
+	float aimed[3] = { base[0], base[1], base[2] };
+	float recoilOff[2];
+
+	if( !ComputeAim( frametime, cmd->buttons, aimed, original, recoilOff ) )
+	{
+		// Assist not active: let the leftover cancel fade out instead of snapping back.
+		if( !silent && ( g_viewOff[0] * g_viewOff[0] + g_viewOff[1] * g_viewOff[1] > 0.0001f ) )
+		{
+			const float keep = std::exp( -15.0f * ( frametime > 0.0f ? frametime : 0.0f ) );
+			g_viewOff[0] *= keep;
+			g_viewOff[1] *= keep;
+			const float faded[3] = {
+				AimMath::Clamp( base[0] + g_viewOff[0], -AimMath::kMaxPitch, AimMath::kMaxPitch ),
+				AimMath::NormalizeAngle( base[1] + g_viewOff[1] ),
+				base[2] };
+			gEngfuncs.SetViewAngles( const_cast<float *>( faded ) );
+			cmdAngles[0] = faded[0];
+			cmdAngles[1] = faded[1];
+			cmdAngles[2] = faded[2];
+		}
+		else
+		{
+			g_viewOff[0] = g_viewOff[1] = 0.0f;
+		}
 		return;
+	}
 
-	if( Cv( c_silent, 0.0f ) != 0.0f )
+	const float sent[3] = {
+		AimMath::Clamp( aimed[0] + recoilOff[0], -AimMath::kMaxPitch, AimMath::kMaxPitch ),
+		AimMath::NormalizeAngle( aimed[1] + recoilOff[1] ),
+		aimed[2] };
+
+	if( silent )
 	{
 		// The player's view stays put, so keep the walking direction the player intended.
+		g_viewOff[0] = g_viewOff[1] = 0.0f;
 		float fwd, side;
-		AimMath::RotateMove( cmd->forwardmove, cmd->sidemove, original[1], aimed[1], fwd, side );
+		AimMath::RotateMove( cmd->forwardmove, cmd->sidemove, original[1], sent[1], fwd, side );
 		cmd->forwardmove = fwd;
 		cmd->sidemove = side;
 	}
 	else
 	{
-		gEngfuncs.SetViewAngles( aimed );
+		g_viewOff[0] = sent[0] - aimed[0];
+		g_viewOff[1] = AimMath::NormalizeAngle( sent[1] - aimed[1] );
+		gEngfuncs.SetViewAngles( const_cast<float *>( sent ) );
 	}
 
-	cmdAngles[0] = aimed[0];
-	cmdAngles[1] = aimed[1];
-	cmdAngles[2] = aimed[2];
+	cmdAngles[0] = sent[0];
+	cmdAngles[1] = sent[1];
+	cmdAngles[2] = sent[2];
 }
 
 void AimAssist_SetPunch( const float *punchangle )
@@ -321,4 +382,114 @@ void AimAssist_SetPunch( const float *punchangle )
 float AimAssist_LookScale()
 {
 	return g_lookScale;
+}
+
+// Boxes, names and distance on live players. Called once per HUD redraw.
+void AimAssist_DrawESP()
+{
+	if( Cv( c_esp, 0.0f ) == 0.0f || CL_IsDead() )
+		return;
+	cl_entity_t *me = gEngfuncs.GetLocalPlayer();
+	if( !me || me->index < 1 || me->index > MAX_PLAYERS )
+		return;
+	float eye[3];
+	if( !GetEyePosition( me, eye ) )
+		return;
+
+	const int maxClients = gEngfuncs.GetMaxClients();
+	const int myTeam = g_PlayerExtraInfo[me->index].teamnumber;
+	const bool showTeam = Cv( c_esp_team, 0.0f ) != 0.0f;
+	const bool showName = Cv( c_esp_name, 1.0f ) != 0.0f;
+	const bool showDist = Cv( c_esp_dist, 1.0f ) != 0.0f;
+	const float range = Cv( c_esp_range, 0.0f );
+	const int thick = ScreenHeight >= 900 ? 2 : 1;
+
+	for( int i = 1; i < kMaxScanEntities && i <= maxClients && i <= MAX_PLAYERS; i++ )
+	{
+		cl_entity_t *ent = gEngfuncs.GetEntityByIndex( i );
+		if( !ent )
+			break;
+		if( ent == me || ent->index == me->index || !ent->player )
+			continue;
+		if( ent->curstate.messagenum < me->curstate.messagenum )
+			continue;
+		if( ent->curstate.modelindex == 0 || ( ent->curstate.effects & EF_NODRAW ) )
+			continue;
+		if( ent->curstate.spectator || ent->curstate.solid == SOLID_NOT )
+			continue;
+		if( g_PlayerExtraInfo[ent->index].dead )
+			continue;
+		const int team = g_PlayerExtraInfo[ent->index].teamnumber;
+		if( team != TEAM_TERRORIST && team != TEAM_CT )
+			continue;
+		const bool mate = team == myTeam;
+		if( mate && !showTeam )
+			continue;
+
+		float zMin = ent->curstate.mins[2], zMax = ent->curstate.maxs[2];
+		if( !std::isfinite( zMin ) || !std::isfinite( zMax ) || zMax - zMin < 1.0f )
+		{
+			const bool ducking = ent->curstate.usehull == 1;
+			zMin = ducking ? kDuckMinZ : kStandMinZ;
+			zMax = ducking ? kDuckMaxZ : kStandMaxZ;
+		}
+		float top[3] = { ent->origin[0], ent->origin[1], ent->origin[2] + zMax };
+		float bot[3] = { ent->origin[0], ent->origin[1], ent->origin[2] + zMin };
+		if( !AimMath::IsFinite3( top ) )
+			continue;
+
+		const float dx = ent->origin[0] - eye[0], dy = ent->origin[1] - eye[1], dz = ent->origin[2] - eye[2];
+		const float dist = std::sqrt( dx * dx + dy * dy + dz * dz );
+		if( range > 0.0f && dist > range )
+			continue;
+
+		float st[3], sb[3];
+		if( gEngfuncs.pTriAPI->WorldToScreen( top, st ) || gEngfuncs.pTriAPI->WorldToScreen( bot, sb ) )
+			continue; // behind the camera
+		const float ty = YPROJECT( st[1] ), by = YPROJECT( sb[1] );
+		const float cx = XPROJECT( ( st[0] + sb[0] ) * 0.5f );
+		const float h = by - ty;
+		if( !std::isfinite( h ) || h < 2.0f || h > ScreenHeight * 4.0f )
+			continue;
+		const float w = h * 0.45f;
+		const int x0 = (int)( cx - w * 0.5f ), y0 = (int)ty, bw = (int)w, bh = (int)h;
+		if( x0 > ScreenWidth || x0 + bw < 0 || y0 > ScreenHeight || y0 + bh < 0 )
+			continue;
+
+		// teammate blue, visible enemy yellow, enemy behind something red
+		int r = 255, g = 40, b = 40;
+		if( mate )
+		{
+			r = 60; g = 140; b = 255;
+		}
+		else
+		{
+			float mid[3] = { ent->origin[0], ent->origin[1], ent->origin[2] + ( zMin + zMax ) * 0.5f };
+			if( IsVisible( eye, mid, ent->index ) )
+			{
+				r = 255; g = 220; b = 40;
+			}
+		}
+
+		FillRGBA( x0, y0, bw, thick, r, g, b, 255 );
+		FillRGBA( x0, y0 + bh - thick, bw, thick, r, g, b, 255 );
+		FillRGBA( x0, y0, thick, bh, r, g, b, 255 );
+		FillRGBA( x0 + bw - thick, y0, thick, bh, r, g, b, 255 );
+
+		if( showName || showDist )
+		{
+			char text[96];
+			const char *name = g_PlayerInfoList[ent->index].name;
+			if( !name )
+				name = "";
+			if( showName && showDist )
+				snprintf( text, sizeof( text ), "%s  %d", name, (int)dist );
+			else if( showName )
+				snprintf( text, sizeof( text ), "%s", name );
+			else
+				snprintf( text, sizeof( text ), "%d", (int)dist );
+			gEngfuncs.pfnDrawSetTextColor( r / 255.0f, g / 255.0f, b / 255.0f );
+			gEngfuncs.pfnDrawConsoleString( x0, y0 - 14, text );
+		}
+	}
 }
