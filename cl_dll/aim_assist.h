@@ -13,6 +13,10 @@ void AimAssist_Init();
 // AimAssist_LookScale().
 void AimAssist_PostCreateMove( float frametime, int active, struct usercmd_s *cmd );
 
+// Receives the server recoil punch angle (vec3, degrees). Call every frame from
+// V_CalcNormalRefdef (view.cpp) with pparams->punchangle.
+void AimAssist_SetPunch( const float *punchangle );
+
 // Multiplier for touch look deltas, 1.0 when no friction applies.
 // Use in FWGSInput::IN_ClientLookEvent (input_xash3d.cpp).
 float AimAssist_LookScale();
