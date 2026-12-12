@@ -10,8 +10,7 @@
 //xxxxxx Move bob and pitch drifting code here and other stuff from view if needed
 
 // Quake is a trademark of Id Software, Inc., (c) 1996 Id Software, Inc. All
-// rights reserved.
-#include "aim_assist.h"
+// rights reserved
 #include "hud.h"
 #include "cl_util.h"
 #include "camera.h"
@@ -27,6 +26,7 @@
 
 #include "vgui_parser.h"
 #include "com_weapons.h"
+#include "aim_assist.h"
 
 extern int g_weaponselect;
 extern cl_enginefunc_t gEngfuncs;
@@ -763,6 +763,7 @@ void DLLEXPORT CL_CreateMove ( float frametime, struct usercmd_s *cmd, int activ
 		VectorCopy( viewangles, oldangles );
 	}
 
+	AimAssist_PostCreateMove( frametime, active, cmd );
 }
 
 /*
