@@ -564,4 +564,13 @@ void AimAssist_DrawESP()
 			if( !name )
 				name = "";
 			if( showName && showDist )
-				snprintf( text, size
+								snprintf( text, sizeof( text ), "%s  %d", name, (int)dist );
+			else if( showName )
+				snprintf( text, sizeof( text ), "%s", name );
+			else
+				snprintf( text, sizeof( text ), "%d", (int)dist );
+			gEngfuncs.pfnDrawSetTextColor( r / 255.0f, g / 255.0f, b / 255.0f );
+			gEngfuncs.pfnDrawConsoleString( x0, y0 - 14, text );
+		}
+	}
+}
