@@ -35,6 +35,7 @@
 #include "camera.h"
 
 #include "draw_util.h"
+#include "aim_assist.h"
 
 #if _WIN32
 #define strncasecmp _strnicmp
@@ -328,6 +329,8 @@ void CHud :: Init( void )
 	CVAR_CREATE( "teammenu_showscores", "0", FCVAR_ARCHIVE );
 	CVAR_CREATE( "menu_bg_fill", "0", FCVAR_ARCHIVE );
 	CVAR_CREATE( "buymenu_stayon", "0", FCVAR_ARCHIVE );
+
+		AimAssist_Init();
 
 	hud_textmode = CVAR_CREATE( "hud_textmode", "0", FCVAR_ARCHIVE );
 	hud_colored  = CVAR_CREATE( "hud_colored", "0", FCVAR_ARCHIVE );
