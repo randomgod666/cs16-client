@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "draw_util.h"
+#include "aim_assist.h"
 
 #define MAX_LOGO_FRAMES 56
 
@@ -142,7 +143,7 @@ int CHud :: Redraw( float flTime, int intermission )
 
 		SPR_DrawAdditive(i, x, y, NULL);
 	}
-
+	AimAssist_DrawESP();
 	// update codepage parameters
 	if( !stricmp( con_charset->string, "cp1251" ))
 	{
