@@ -20,3 +20,5 @@ void AimAssist_SetPunch( const float *punchangle );
 // Multiplier for touch look deltas, 1.0 when no friction applies.
 // Use in FWGSInput::IN_ClientLookEvent (input_xash3d.cpp).
 float AimAssist_LookScale();
+// Draws ESP boxes/names/distance. Call once per HUD redraw from CHud::Redraw (hud_redraw.cpp).
+void AimAssist_DrawESP();
