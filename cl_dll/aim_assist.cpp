@@ -42,6 +42,7 @@ cvar_t *c_visible;     // 1 = require line of sight
 cvar_t *c_trigger;     // 1 = only assist while the attack button is held
 cvar_t *c_silent;      // 1 = change only the usercmd, not the view
 cvar_t *c_recoil;      // 0..2, share of the server recoil punch to cancel
+cvar_t *c_multipoint;  // 1 = if the preferred spot is hidden, aim at another visible part of the body
 cvar_t *c_near_dist;   // units; targets closer than this get the near settings, 0 = off
 cvar_t *c_near_height; // aim_height used at close range (upper/middle torso)
 cvar_t *c_near_speed;  // 0..1, multiplier on aim_speed at close range
@@ -96,8 +97,9 @@ bool IsVisible( const float eye[3], const float point[3], int targetIndex )
 	return gEngfuncs.pEventAPI->EV_IndexFromTrace( &tr ) == targetIndex;
 }
 
-// Decides whether ent is a usable target and computes the point to aim at.
-bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, const float eye[3], float farHeight, bool teamCheck, float point[3], float &farBlend )
+// Decides whether ent is a usable target.
+// Outputs the preferred height (0..1 of the hull), the hull z bounds and the near/far blend.
+bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, const float eye[3], float farHeight, bool teamCheck, float &prefHeight, float &zMin, float &zMax, float &farBlend )
 {
 	if( !ent || ent == me || ent->index == me->index )
 		return false;
@@ -137,18 +139,84 @@ bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, const float
 		aimHeight = nearHeight + ( farHeight - nearHeight ) * farBlend;
 	}
 
-	float zMin = ent->curstate.mins[2];
-	float zMax = ent->curstate.maxs[2];
+	zMin = ent->curstate.mins[2];
+	zMax = ent->curstate.maxs[2];
 	if( !std::isfinite( zMin ) || !std::isfinite( zMax ) || zMax - zMin < 1.0f )
 	{
 		const bool ducking = ent->curstate.usehull == 1;
 		zMin = ducking ? kDuckMinZ : kStandMinZ;
 		zMax = ducking ? kDuckMaxZ : kStandMaxZ;
 	}
-	point[0] = ent->origin[0];
-	point[1] = ent->origin[1];
-	point[2] = ent->origin[2] + zMin + ( zMax - zMin ) * aimHeight;
-	return AimMath::IsFinite3( point );
+	prefHeight = aimHeight;
+	return true;
+}
+
+// Fills pts with the points to try on one player, best first: the preferred height, then
+// other heights ordered by how close they are to it, then the same heights shifted a little
+// to each side (for a target peeking around a corner). Returns the number of points.
+int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, float pts[][3], int maxPts )
+{
+	static const float kHeights[] = { 0.88f, 0.78f, 0.68f, 0.55f, 0.42f, 0.28f, 0.12f };
+	const int nh = (int)( sizeof( kHeights ) / sizeof( kHeights[0] ) );
+
+	float order[1 + 7];
+	int n = 0;
+	order[n++] = prefHeight;
+	if( multi )
+	{
+		bool used[7] = { false, false, false, false, false, false, false };
+		for( int k = 0; k < nh; k++ )
+		{
+			int bestJ = -1;
+			float bestD = 1000.0f;
+			for( int j = 0; j < nh; j++ )
+			{
+				if( used[j] )
+					continue;
+				const float d = kHeights[j] > prefHeight ? kHeights[j] - prefHeight : prefHeight - kHeights[j];
+				if( d < bestD )
+				{
+					bestD = d;
+					bestJ = j;
+				}
+			}
+			if( bestJ < 0 )
+				break;
+			used[bestJ] = true;
+			if( bestD >= 0.04f ) // skip near duplicates of the preferred height
+				order[n++] = kHeights[bestJ];
+		}
+	}
+
+	int count = 0;
+	for( int k = 0; k < n && count < maxPts; k++ )
+	{
+		pts[count][0] = ent->origin[0];
+		pts[count][1] = ent->origin[1];
+		pts[count][2] = ent->origin[2] + zMin + ( zMax - zMin ) * order[k];
+		count++;
+	}
+	if( multi )
+	{
+		// Horizontal direction to the target, then the sideways direction.
+		float dx = ent->origin[0] - eye[0], dy = ent->origin[1] - eye[1];
+		const float len = std::sqrt( dx * dx + dy * dy );
+		if( len > 1.0f )
+		{
+			const float sx = dy / len * 7.0f, sy = -dx / len * 7.0f;
+			for( int side = -1; side <= 1; side += 2 )
+			{
+				for( int k = 0; k < n && count < maxPts; k++ )
+				{
+					pts[count][0] = ent->origin[0] + sx * side;
+					pts[count][1] = ent->origin[1] + sy * side;
+					pts[count][2] = ent->origin[2] + zMin + ( zMax - zMin ) * order[k];
+					count++;
+				}
+			}
+		}
+	}
+	return count;
 }
 
 // Picks the visible target closest to the crosshair within scanFov.
@@ -160,6 +228,7 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 	const bool needVisible = Cv( c_visible, 1.0f ) != 0.0f;
 	const float range = Cv( c_range, 0.0f );
 	const float rangeSq = range * range;
+	const bool multi = Cv( c_multipoint, 1.0f ) != 0.0f;
 
 	bool found = false;
 	best.distance = scanFov;
@@ -169,34 +238,45 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 		if( !ent )
 			break;
 
-		float point[3];
+		float prefHeight = aimHeight, zMin = 0.0f, zMax = 0.0f;
 		float farBlend = 1.0f;
-		if( !GetAimPoint( me, ent, maxClients, eye, aimHeight, teamCheck, point, farBlend ) )
+		if( !GetAimPoint( me, ent, maxClients, eye, aimHeight, teamCheck, prefHeight, zMin, zMax, farBlend ) )
 			continue;
 
-		if( range > 0.0f )
+		float pts[24][3];
+		const int count = BuildAimPoints( ent, eye, prefHeight, zMin, zMax, multi && needVisible, pts, 24 );
+
+		// First point (best first) that is in range, inside the cone and visible.
+		for( int k = 0; k < count; k++ )
 		{
-			const float dx = point[0] - eye[0], dy = point[1] - eye[1], dz = point[2] - eye[2];
-			if( dx * dx + dy * dy + dz * dz > rangeSq )
+			const float *point = pts[k];
+			if( !AimMath::IsFinite3( point ) )
 				continue;
+			if( range > 0.0f )
+			{
+				const float dx = point[0] - eye[0], dy = point[1] - eye[1], dz = point[2] - eye[2];
+				if( dx * dx + dy * dy + dz * dz > rangeSq )
+					continue;
+			}
+
+			float angles[3];
+			if( !AimMath::DirectionToAngles( eye, point, angles ) )
+				continue;
+			const float dist = AimMath::AngularDistance( viewAngles, angles );
+			if( dist >= best.distance )
+				continue;
+			if( needVisible && !IsVisible( eye, point, ent->index ) )
+				continue;
+
+			best.index = ent->index;
+			best.angles[0] = angles[0];
+			best.angles[1] = angles[1];
+			best.angles[2] = angles[2];
+			best.distance = dist;
+			best.farBlend = farBlend;
+			found = true;
+			break;
 		}
-
-		float angles[3];
-		if( !AimMath::DirectionToAngles( eye, point, angles ) )
-			continue;
-		const float dist = AimMath::AngularDistance( viewAngles, angles );
-		if( dist >= best.distance )
-			continue;
-		if( needVisible && !IsVisible( eye, point, ent->index ) )
-			continue;
-
-		best.index = ent->index;
-		best.angles[0] = angles[0];
-		best.angles[1] = angles[1];
-		best.angles[2] = angles[2];
-		best.distance = dist;
-		best.farBlend = farBlend;
-		found = true;
 	}
 	return found;
 }
@@ -284,6 +364,7 @@ void AimAssist_Init()
 	c_trigger = CVAR_CREATE( "aim_trigger", "1", FCVAR_ARCHIVE );
 	c_silent = CVAR_CREATE( "aim_silent", "0", FCVAR_ARCHIVE );
 	c_recoil = CVAR_CREATE( "aim_recoil", "1", FCVAR_ARCHIVE );
+	c_multipoint = CVAR_CREATE( "aim_multipoint", "1", FCVAR_ARCHIVE );
 	c_near_dist = CVAR_CREATE( "aim_near_dist", "0", FCVAR_ARCHIVE );
 	c_near_height = CVAR_CREATE( "aim_near_height", "0.55", FCVAR_ARCHIVE );
 	c_near_speed = CVAR_CREATE( "aim_near_speed", "0.5", FCVAR_ARCHIVE );
@@ -483,13 +564,4 @@ void AimAssist_DrawESP()
 			if( !name )
 				name = "";
 			if( showName && showDist )
-				snprintf( text, sizeof( text ), "%s  %d", name, (int)dist );
-			else if( showName )
-				snprintf( text, sizeof( text ), "%s", name );
-			else
-				snprintf( text, sizeof( text ), "%d", (int)dist );
-			gEngfuncs.pfnDrawSetTextColor( r / 255.0f, g / 255.0f, b / 255.0f );
-			gEngfuncs.pfnDrawConsoleString( x0, y0 - 14, text );
-		}
-	}
-}
+				snprintf( text, size
