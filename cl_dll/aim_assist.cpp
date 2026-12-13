@@ -41,25 +41,14 @@ const float kDuckMinZ = -18.0f, kDuckMaxZ = 18.0f;
 // ---------------------------------------------------------------------------
 const int kUnsetId = -1;
 
-// Hitgroup ids of the player model groups used by aim_bone. They are taken from your
-// tree's HITGROUP_* #defines when those exist. If they do not (or are an enum), they stay
-// kUnsetId and aim_bone falls back to the hull points; then type the three numbers in by
-// hand from wherever your tree defines the hitgroups (search HITGROUP_HEAD).
-#ifdef HITGROUP_HEAD
-const int kHitGroupHead = HITGROUP_HEAD;
-#else
-const int kHitGroupHead = kUnsetId;
-#endif
-#ifdef HITGROUP_CHEST
-const int kHitGroupChest = HITGROUP_CHEST;
-#else
-const int kHitGroupChest = kUnsetId;
-#endif
-#ifdef HITGROUP_STOMACH
-const int kHitGroupStomach = HITGROUP_STOMACH;
-#else
-const int kHitGroupStomach = kUnsetId;
-#endif
+// Hitgroup ids of the player model groups used by aim_bone. Measured from this tree:
+// dlls/monsters.h declares HITGROUP_* as an enum (GENERIC 0, HEAD 1, CHEST 2, STOMACH 3, ...),
+// not as #defines, and the client does not include that header, so the values are copied here.
+// Whether the CS player models really tag their boxes with these numbers is not checked:
+// run "aim_debug 1" and look at the hitbox report, or fall back with "aim_bone 0".
+const int kHitGroupHead = 1;
+const int kHitGroupChest = 2;
+const int kHitGroupStomach = 3;
 
 // Weapon classnames the weapon filter treats as "not a gun". Source: the weapon table of
 // ReGameDLL_CS (weapon_knife, weapon_c4, weapon_hegrenade, weapon_smokegrenade).
@@ -73,6 +62,11 @@ const int kNonGunCount = (int)( sizeof( kNonGunNames ) / sizeof( kNonGunNames[0]
 // tapped by the triggerbot; a weapon not in this list is held down instead.
 const char *const kPistolNames[] = { "weapon_p228", "weapon_glock18", "weapon_usp", "weapon_elite", "weapon_fiveseven", "weapon_deagle" };
 const int kPistolCount = (int)( sizeof( kPistolNames ) / sizeof( kPistolNames[0] ) );
+
+// UNVERIFIED: the usual CS 1.6 sniper classnames (scout, AWP, SG550, G3SG1). Not read from
+// your tree; aim_debug 1 prints the names your HUD reports.
+const char *const kSniperNames[] = { "weapon_scout", "weapon_awp", "weapon_sg550", "weapon_g3sg1" };
+const int kSniperCount = (int)( sizeof( kSniperNames ) / sizeof( kSniperNames[0] ) );
 
 // All values are UNCALIBRATED defaults; tune them on the device.
 const float kLockHoldTime = 0.5f;   // seconds a sticky lock survives without a refresh
@@ -89,6 +83,7 @@ cvar_t *c_height;      // 0 = feet, 1 = top of the hull
 cvar_t *c_teamcheck;   // 1 = only enemy team, 0 = anyone alive
 cvar_t *c_visible;     // 1 = require line of sight
 cvar_t *c_trigger;     // 1 = only assist while the attack button is held
+cvar_t *c_sniper;      // 1 = with a sniper rifle the assist works without holding attack
 cvar_t *c_silent;      // 1 = change only the usercmd, not the view
 cvar_t *c_recoil;      // 0..2, share of the server recoil punch to cancel
 cvar_t *c_multipoint;  // 1 = if the preferred spot is hidden, aim at another visible part of the body
@@ -157,6 +152,36 @@ float Cv( const cvar_t *c, float fallback )
 	return ( c && std::isfinite( c->value ) ) ? c->value : fallback;
 }
 
+// Traces against other players need the same setup the game's own bullet code uses
+// (EV_HLDM_FireBullets in ev_hldm.cpp): predict the players, push the movement state and
+// make every player except ourselves solid. Without it a trace can pass straight through a
+// player, so line of sight and the triggerbot misjudge. Create one object per scan.
+class PlayerTraceScope
+{
+public:
+	explicit PlayerTraceScope( const cl_entity_t *me )
+	{
+		gEngfuncs.pEventAPI->EV_SetUpPlayerPrediction( false, true );
+		gEngfuncs.pEventAPI->EV_PushPMStates();
+		gEngfuncs.pEventAPI->EV_SetSolidPlayers( me ? me->index - 1 : -1 );
+	}
+	~PlayerTraceScope()
+	{
+		gEngfuncs.pEventAPI->EV_PopPMStates();
+	}
+	PlayerTraceScope( const PlayerTraceScope & ) = delete;
+	PlayerTraceScope &operator=( const PlayerTraceScope & ) = delete;
+};
+
+// True when the server told us which team we are on. With no team info (free for all, or the
+// team message not received) the team check cannot tell anyone apart, so everyone counts as
+// an enemy instead of nobody being targetable.
+bool MyTeamKnown( const cl_entity_t *me )
+{
+	const int t = g_PlayerExtraInfo[me->index].teamnumber;
+	return t == TEAM_TERRORIST || t == TEAM_CT;
+}
+
 struct Candidate
 {
 	int index;
@@ -192,6 +217,11 @@ bool WeaponAllowsAssist()
 bool WeaponIsPistol()
 {
 	return g_weaponName[0] != '\0' && NameInList( g_weaponName, kPistolNames, kPistolCount );
+}
+
+bool WeaponIsSniper()
+{
+	return g_weaponName[0] != '\0' && NameInList( g_weaponName, kSniperNames, kSniperCount );
 }
 
 bool HitGroupsConfigured()
@@ -256,7 +286,7 @@ bool IsValidTarget( cl_entity_t *me, cl_entity_t *ent, int maxClients, bool team
 	if( info.dead )
 		return false;
 	const int theirTeam = info.teamnumber;
-	if( teamCheck )
+	if( teamCheck && MyTeamKnown( me ) )
 	{
 		const int myTeam = g_PlayerExtraInfo[me->index].teamnumber;
 		if( theirTeam != TEAM_TERRORIST && theirTeam != TEAM_CT )
@@ -401,6 +431,8 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 	Candidate locked = {};
 	bool lockedFound = false;
 
+	PlayerTraceScope traceScope( me ); // one trace setup for the whole scan
+
 	bool found = false;
 	best.distance = scanFov;
 	for( int i = 1; i < kMaxScanEntities && i <= maxClients; i++ )
@@ -522,7 +554,8 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3], const float 
 		return false;
 	if( !WeaponAllowsAssist() ) // touch friction above still works with any weapon
 		return false;
-	if( Cv( c_trigger, 1.0f ) != 0.0f && !( buttons & IN_ATTACK ) )
+	// aim_trigger 1 needs the attack button; aim_sniper 1 lifts that for sniper rifles.
+	if( Cv( c_trigger, 1.0f ) != 0.0f && !( buttons & IN_ATTACK ) && !( Cv( c_sniper, 1.0f ) != 0.0f && WeaponIsSniper() ) )
 		return false;
 
 	// Bullets and the screen centre both go along view + punch. The view follows the target
@@ -631,6 +664,7 @@ bool ShotHitsEnemy( cl_entity_t *me, const float eye[3], const float shotAngles[
 		return false;
 
 	pmtrace_t tr;
+	PlayerTraceScope traceScope( me );
 	gEngfuncs.pEventAPI->EV_SetTraceHull( 2 ); // point hull
 	gEngfuncs.pEventAPI->EV_PlayerTrace( const_cast<float *>( eye ), end, PM_STUDIO_BOX, -1, &tr );
 	if( tr.fraction >= 1.0f )
@@ -692,6 +726,7 @@ void AimAssist_Init()
 	c_teamcheck = CVAR_CREATE( "aim_teamcheck", "1", FCVAR_ARCHIVE );
 	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
 	c_trigger = CVAR_CREATE( "aim_trigger", "1", FCVAR_ARCHIVE );
+	c_sniper = CVAR_CREATE( "aim_sniper", "1", FCVAR_ARCHIVE );
 	c_silent = CVAR_CREATE( "aim_silent", "0", FCVAR_ARCHIVE );
 	c_recoil = CVAR_CREATE( "aim_recoil", "1", FCVAR_ARCHIVE );
 	c_multipoint = CVAR_CREATE( "aim_multipoint", "1", FCVAR_ARCHIVE );
@@ -840,6 +875,9 @@ void AimAssist_DrawESP()
 	const bool showDist = Cv( c_esp_dist, 1.0f ) != 0.0f;
 	const float range = Cv( c_esp_range, 0.0f );
 	const int thick = ScreenHeight >= 900 ? 2 : 1;
+	const bool myTeamKnown = MyTeamKnown( me );
+
+	PlayerTraceScope traceScope( me );
 
 	for( int i = 1; i < kMaxScanEntities && i <= maxClients && i <= MAX_PLAYERS; i++ )
 	{
@@ -857,9 +895,9 @@ void AimAssist_DrawESP()
 		if( g_PlayerExtraInfo[ent->index].dead )
 			continue;
 		const int team = g_PlayerExtraInfo[ent->index].teamnumber;
-		if( team != TEAM_TERRORIST && team != TEAM_CT )
+		if( myTeamKnown && team != TEAM_TERRORIST && team != TEAM_CT )
 			continue;
-		const bool mate = team == myTeam;
+		const bool mate = myTeamKnown && team == myTeam;
 		if( mate && !showTeam )
 			continue;
 
