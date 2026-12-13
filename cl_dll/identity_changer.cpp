@@ -67,9 +67,10 @@ void Identity_ForceNew()
     gEngfuncs.pfnClientCmd(cmd);
 
     if (c_id_reconnect && c_id_reconnect->value != 0.0f)
-{
-    gEngfuncs.pfnClientCmd("disconnect\n");
-    gEngfuncs.Con_Printf("[identity] Disconnected. Rejoin to apply new UID.\n");
+    {
+        gEngfuncs.pfnClientCmd("disconnect\n");
+        gEngfuncs.Con_Printf("[identity] Disconnected. Rejoin to apply new UID.\n");
+    }
 }
 
 static void Identity_NewCommand()
@@ -95,8 +96,10 @@ void Identity_InstallHooks()
 void Identity_Init()
 {
     c_id_rotate    = CVAR_CREATE("id_rotate",    "0",      FCVAR_ARCHIVE);
-    c_id_prefix    = CVAR_CREATE("id_prefix",    "player", FCVAR_ARCHIVE); srand((unsigned int)time(NULL));
+    c_id_prefix    = CVAR_CREATE("id_prefix",    "player", FCVAR_ARCHIVE);
     c_id_reconnect = CVAR_CREATE("id_reconnect", "0",      FCVAR_ARCHIVE);
+
+    srand((unsigned int)time(NULL));
 
     Identity_GenerateUid();
 
