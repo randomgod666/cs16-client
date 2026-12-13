@@ -67,7 +67,9 @@ void Identity_ForceNew()
     gEngfuncs.pfnClientCmd(cmd);
 
     if (c_id_reconnect && c_id_reconnect->value != 0.0f)
-        gEngfuncs.pfnClientCmd("retry\n");
+{
+    gEngfuncs.pfnClientCmd("disconnect\n");
+    gEngfuncs.Con_Printf("[identity] Disconnected. Rejoin to apply new UID.\n");
 }
 
 static void Identity_NewCommand()
