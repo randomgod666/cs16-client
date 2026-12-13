@@ -36,6 +36,7 @@
 #include "environment.h"
 
 #include "cl_util.h"
+#include "identity_changer.h"
 
 cl_enginefunc_t		gEngfuncs  = { };
 render_api_t		gRenderAPI = { };
@@ -103,6 +104,10 @@ int DLLEXPORT Initialize( cl_enginefunc_t *pEnginefuncs, int iVersion )
 		return 0;
 
 	gEngfuncs = *pEnginefuncs;
+	
+	Identity_Init();
+	Identity_InstallHooks();
+	Identity_OnStartup();
 
 	// Register cvar to allow using old touch menus (1 = use old cfg-based menus)
 
