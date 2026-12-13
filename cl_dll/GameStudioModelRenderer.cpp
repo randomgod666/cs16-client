@@ -39,6 +39,7 @@
 #include "pm_defs.h"
 #include "camera.h"
 #include "eventscripts.h"
+#include "aim_assist.h"
 
 #define ANIM_WALK_SEQUENCE 3
 #define ANIM_JUMP_SEQUENCE 6
@@ -377,6 +378,10 @@ void CGameStudioModelRenderer::StudioSetupBones(void)
 			ConcatTransforms((*m_plighttransform)[pbones[i].parent], bonematrix, (*m_plighttransform)[i]);
 		}
 	}
+		// aim_bone: hand the finished bones of every drawn player to the aim assist.
+	// m_plighttransform is the world-space transform in both the hardware and software paths.
+	if (m_pCurrentEntity && m_pCurrentEntity->player)
+		AimAssist_CaptureHitboxes(m_pCurrentEntity->index, m_pStudioHeader, (const float *)(*m_plighttransform));
 }
 
 void CGameStudioModelRenderer::StudioEstimateGait(entity_state_t *pplayer)
