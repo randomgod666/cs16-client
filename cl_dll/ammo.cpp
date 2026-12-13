@@ -34,6 +34,7 @@
 #include "draw_util.h"
 #include "triangleapi.h"
 #include "weapontype.h"
+#include "aim_assist.h"
 
 #ifndef M_PI
 #define M_PI		3.14159265358979323846	// matches value in gcc v2 math.h
@@ -597,6 +598,7 @@ int CHudAmmo::MsgFunc_CurWeapon(const char *pszName, int iSize, void *pbuf )
 
 	if ( iId < 1 )
 	{
+		AimAssist_SetWeapon( nullptr ); // no weapon in hand
 		HideCrosshair();
 		return 0;
 	}
@@ -628,6 +630,7 @@ int CHudAmmo::MsgFunc_CurWeapon(const char *pszName, int iSize, void *pbuf )
 		return 1;
 
 	m_pWeapon = pWeapon;
+	AimAssist_SetWeapon( pWeapon->szName ); // classname, for aim_weaponfilter and the triggerbot
 
 	if( gHUD.m_iFOV >= 90 )
 	{ // normal crosshairs
