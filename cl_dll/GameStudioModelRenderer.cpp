@@ -1195,5 +1195,5 @@ int DLLEXPORT HUD_GetStudioModelInterface( int version, struct r_studio_interfac
 
 	// Success
 	return 1;
-}
+}_
 
