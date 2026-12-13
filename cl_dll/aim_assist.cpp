@@ -1,6 +1,8 @@
 // Aim assist for cs16-client (FWGS/cs16-client, cl_dll).
 // Targets are players only: Counter-Strike has no monsters.
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 
 #include "hud.h"
 #include "cl_util.h"
@@ -12,7 +14,7 @@
 #include "event_api.h"
 #include "usercmd.h"
 #include "triangleapi.h"
-#include <cstdio>
+#include "studio.h"
 
 #include "aim_math.h"
 #include "aim_assist.h"
@@ -24,13 +26,60 @@ namespace
 // Upper bound for the entity loop. The engine returns NULL past its own limit.
 const int kMaxScanEntities = 1024;
 
+// Capacity of the per-player aim point list (bone point + height points + side points).
+const int kMaxPoints = 32;
+
 // Hull bounds relative to the origin, used when the entity state carries none.
 // Standing hull is 72 units tall, ducking hull is 36. These are the standard
 // GoldSrc player hulls, not measured on your build.
 const float kStandMinZ = -36.0f, kStandMaxZ = 36.0f;
 const float kDuckMinZ = -18.0f, kDuckMaxZ = 18.0f;
 
+// ---------------------------------------------------------------------------
+// BUILD-DEPENDENT INPUTS. kUnsetId is -1 and is never a real id, so "not filled in"
+// can be told apart from a real 0 (HITGROUP_GENERIC would be 0).
+// ---------------------------------------------------------------------------
+const int kUnsetId = -1;
+
+// Hitgroup ids of the player model groups used by aim_bone. They are taken from your
+// tree's HITGROUP_* #defines when those exist. If they do not (or are an enum), they stay
+// kUnsetId and aim_bone falls back to the hull points; then type the three numbers in by
+// hand from wherever your tree defines the hitgroups (search HITGROUP_HEAD).
+#ifdef HITGROUP_HEAD
+const int kHitGroupHead = HITGROUP_HEAD;
+#else
+const int kHitGroupHead = kUnsetId;
+#endif
+#ifdef HITGROUP_CHEST
+const int kHitGroupChest = HITGROUP_CHEST;
+#else
+const int kHitGroupChest = kUnsetId;
+#endif
+#ifdef HITGROUP_STOMACH
+const int kHitGroupStomach = HITGROUP_STOMACH;
+#else
+const int kHitGroupStomach = kUnsetId;
+#endif
+
+// Weapon classnames the weapon filter treats as "not a gun". Source: the weapon table of
+// ReGameDLL_CS (weapon_knife, weapon_c4, weapon_hegrenade, weapon_smokegrenade).
+// weapon_flashbang follows the same naming but was not in the part of that table I could
+// read. Not yet checked against your client: set aim_debug 1 and switch weapons to see
+// the names your HUD reports.
+const char *const kNonGunNames[] = { "weapon_knife", "weapon_c4", "weapon_hegrenade", "weapon_smokegrenade", "weapon_flashbang" };
+const int kNonGunCount = (int)( sizeof( kNonGunNames ) / sizeof( kNonGunNames[0] ) );
+
+// UNVERIFIED: the usual CS 1.6 pistol classnames. Not read from your tree. Pistols are
+// tapped by the triggerbot; a weapon not in this list is held down instead.
+const char *const kPistolNames[] = { "weapon_p228", "weapon_glock18", "weapon_usp", "weapon_elite", "weapon_fiveseven", "weapon_deagle" };
+const int kPistolCount = (int)( sizeof( kPistolNames ) / sizeof( kPistolNames[0] ) );
+
 // All values are UNCALIBRATED defaults; tune them on the device.
+const float kLockHoldTime = 0.5f;   // seconds a sticky lock survives without a refresh
+const float kHitboxMaxAge = 0.15f;  // seconds; older bone data is ignored (from the request)
+const float kTriggerReach = 8192.0f; // trace length when aim_range is 0 (plausibility bound)
+const int kMaxHitboxes = 128;       // plausibility bound on the hitbox count of a model
+
 cvar_t *c_mode;        // 0 off, 1 smooth, 2 snap
 cvar_t *c_fov;         // aim cone, degrees from the crosshair
 cvar_t *c_range;       // max distance in units, 0 = unlimited
@@ -54,6 +103,12 @@ cvar_t *c_esp_range;   // max distance, 0 = unlimited
 cvar_t *c_friction;    // 1 = touch friction on
 cvar_t *c_friction_fov;
 cvar_t *c_friction_min;
+cvar_t *c_weaponfilter; // 1 = aim and triggerbot only act with guns (not knife, grenades, C4)
+cvar_t *c_bone;         // 0 hull height, 1 head, 2 chest, 3 stomach (real hitboxes when available)
+cvar_t *c_lock;         // 1 = keep the current target until another is clearly closer
+cvar_t *c_lock_margin;  // degrees a new target must win by
+cvar_t *c_triggerbot;   // 1 = press attack while the shot direction is on an enemy
+cvar_t *c_debug;        // 1 = print weapon changes to the console
 
 float g_lookScale = 1.0f;
 
@@ -64,6 +119,38 @@ float g_viewOff[2] = { 0.0f, 0.0f };
 // Server recoil punch in degrees [pitch, yaw, roll], refreshed every rendered frame.
 // Bullets leave along view angles + punch (weapon code: v_angle + punchangle).
 float g_punch[3] = { 0.0f, 0.0f, 0.0f };
+
+// Sticky target: entity index and client time of the last target found. 0 = none.
+int g_lockIndex = 0;
+float g_lockTime = 0.0f;
+
+// Triggerbot pistol tap: flips every command while the shot is on an enemy.
+int g_triggerPhase = 0;
+
+// Held weapon classname as reported by the HUD. Empty = never supplied.
+char g_weaponName[48] = "";
+
+// Latest bone-derived aim points per player: slot 0 head, 1 chest, 2 stomach.
+struct HitboxSnapshot
+{
+	float time;     // client time of the capture
+	bool valid[3];
+	float pos[3][3];
+};
+HitboxSnapshot g_hitboxes[MAX_PLAYERS + 1];
+bool g_everCaptured = false;
+
+bool g_warnedWeapon = false;
+bool g_warnedHitgroup = false;
+bool g_warnedBones = false;
+
+void WarnOnce( bool &flag, const char *msg )
+{
+	if( flag )
+		return;
+	flag = true;
+	gEngfuncs.pfnConsolePrint( msg );
+}
 
 float Cv( const cvar_t *c, float fallback )
 {
@@ -77,6 +164,60 @@ struct Candidate
 	float distance;  // angular distance from the crosshair, degrees
 	float farBlend;  // 0 = close range settings, 1 = normal settings
 };
+
+bool NameInList( const char *name, const char *const *list, int count )
+{
+	for( int i = 0; i < count; i++ )
+	{
+		if( std::strcmp( name, list[i] ) == 0 )
+			return true;
+	}
+	return false;
+}
+
+// aim_weaponfilter: true when the held weapon may use the aim assist and the triggerbot.
+// If the weapon is unknown the filter cannot decide: it stays inactive and says so once.
+bool WeaponAllowsAssist()
+{
+	if( Cv( c_weaponfilter, 1.0f ) == 0.0f )
+		return true;
+	if( g_weaponName[0] == '\0' )
+	{
+		WarnOnce( g_warnedWeapon, "aim_weaponfilter: no weapon name received yet (AimAssist_SetWeapon is not wired), filter inactive\n" );
+		return true;
+	}
+	return !NameInList( g_weaponName, kNonGunNames, kNonGunCount );
+}
+
+bool WeaponIsPistol()
+{
+	return g_weaponName[0] != '\0' && NameInList( g_weaponName, kPistolNames, kPistolCount );
+}
+
+bool HitGroupsConfigured()
+{
+	return kHitGroupHead != kUnsetId && kHitGroupChest != kUnsetId && kHitGroupStomach != kUnsetId;
+}
+
+// Bone-derived aim point for one player, or false if missing, invalid or older than
+// kHitboxMaxAge. slot: 0 head, 1 chest, 2 stomach.
+bool GetHitboxPoint( int entIndex, int slot, float now, float out[3] )
+{
+	if( entIndex < 1 || entIndex > MAX_PLAYERS || slot < 0 || slot > 2 )
+		return false;
+	const HitboxSnapshot &s = g_hitboxes[entIndex];
+	if( !s.valid[slot] )
+		return false;
+	const float age = now - s.time;
+	if( !std::isfinite( age ) || age < 0.0f || age > kHitboxMaxAge )
+		return false;
+	if( !AimMath::IsFinite3( s.pos[slot] ) )
+		return false;
+	out[0] = s.pos[slot][0];
+	out[1] = s.pos[slot][1];
+	out[2] = s.pos[slot][2];
+	return true;
+}
 
 bool GetEyePosition( cl_entity_t *me, float out[3] )
 {
@@ -97,9 +238,8 @@ bool IsVisible( const float eye[3], const float point[3], int targetIndex )
 	return gEngfuncs.pEventAPI->EV_IndexFromTrace( &tr ) == targetIndex;
 }
 
-// Decides whether ent is a usable target.
-// Outputs the preferred height (0..1 of the hull), the hull z bounds and the near/far blend.
-bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, const float eye[3], float farHeight, bool teamCheck, float &prefHeight, float &zMin, float &zMax, float &farBlend )
+// True if ent is a live player the assist may target (team check optional).
+bool IsValidTarget( cl_entity_t *me, cl_entity_t *ent, int maxClients, bool teamCheck )
 {
 	if( !ent || ent == me || ent->index == me->index )
 		return false;
@@ -124,6 +264,15 @@ bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, const float
 		if( myTeam == theirTeam )
 			return false;
 	}
+	return true;
+}
+
+// Decides whether ent is a usable target.
+// Outputs the preferred height (0..1 of the hull), the hull z bounds and the near/far blend.
+bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, const float eye[3], float farHeight, bool teamCheck, float &prefHeight, float &zMin, float &zMax, float &farBlend )
+{
+	if( !IsValidTarget( me, ent, maxClients, teamCheck ) )
+		return false;
 
 	// Blend from the near height to the normal height over a band after near_dist,
 	// so the aim point does not jump when an enemy crosses the distance.
@@ -151,13 +300,26 @@ bool GetAimPoint( cl_entity_t *me, cl_entity_t *ent, int maxClients, const float
 	return true;
 }
 
-// Fills pts with the points to try on one player, best first: the preferred height, then
-// other heights ordered by how close they are to it, then the same heights shifted a little
-// to each side (for a target peeking around a corner). Returns the number of points.
-int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, float pts[][3], int maxPts )
+// Fills pts with the points to try on one player, best first: the bone point when there is
+// one, then the preferred height, then other heights ordered by how close they are to it,
+// then the same heights shifted a little to each side (for a target peeking around a
+// corner). With a bone point and multi off, only the bone point is used.
+// Returns the number of points.
+int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, const float *bonePoint, float pts[][3], int maxPts )
 {
 	static const float kHeights[] = { 0.88f, 0.78f, 0.68f, 0.55f, 0.42f, 0.28f, 0.12f };
 	const int nh = (int)( sizeof( kHeights ) / sizeof( kHeights[0] ) );
+
+	int count = 0;
+	if( bonePoint && maxPts > 0 )
+	{
+		pts[count][0] = bonePoint[0];
+		pts[count][1] = bonePoint[1];
+		pts[count][2] = bonePoint[2];
+		count++;
+		if( !multi )
+			return count;
+	}
 
 	float order[1 + 7];
 	int n = 0;
@@ -188,7 +350,6 @@ int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight
 		}
 	}
 
-	int count = 0;
 	for( int k = 0; k < n && count < maxPts; k++ )
 	{
 		pts[count][0] = ent->origin[0];
@@ -219,7 +380,8 @@ int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight
 	return count;
 }
 
-// Picks the visible target closest to the crosshair within scanFov.
+// Picks the visible target closest to the crosshair within scanFov. With aim_lock on, the
+// previous target is kept unless another one is closer by more than aim_lock_margin.
 bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles[3], float scanFov, Candidate &best )
 {
 	const int maxClients = gEngfuncs.GetMaxClients();
@@ -229,6 +391,15 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 	const float range = Cv( c_range, 0.0f );
 	const float rangeSq = range * range;
 	const bool multi = Cv( c_multipoint, 1.0f ) != 0.0f;
+	const int boneMode = (int)AimMath::Clamp( Cv( c_bone, 2.0f ), 0.0f, 3.0f );
+
+	const float now = gEngfuncs.GetClientTime();
+	const bool lockOn = Cv( c_lock, 1.0f ) != 0.0f;
+	const float lockMargin = AimMath::Clamp( Cv( c_lock_margin, 3.0f ), 0.0f, 45.0f );
+	const bool lockFresh = now >= g_lockTime && now - g_lockTime < kLockHoldTime;
+	const int lockedIndex = ( lockOn && lockFresh ) ? g_lockIndex : 0;
+	Candidate locked = {};
+	bool lockedFound = false;
 
 	bool found = false;
 	best.distance = scanFov;
@@ -243,8 +414,13 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 		if( !GetAimPoint( me, ent, maxClients, eye, aimHeight, teamCheck, prefHeight, zMin, zMax, farBlend ) )
 			continue;
 
-		float pts[24][3];
-		const int count = BuildAimPoints( ent, eye, prefHeight, zMin, zMax, multi && needVisible, pts, 24 );
+		float bonePos[3];
+		const bool haveBone = boneMode > 0 && GetHitboxPoint( ent->index, boneMode - 1, now, bonePos );
+		if( boneMode > 0 && !haveBone && !g_everCaptured )
+			WarnOnce( g_warnedBones, "aim_bone: no hitbox data received yet (AimAssist_CaptureHitboxes is not wired), using hull points\n" );
+
+		float pts[kMaxPoints][3];
+		const int count = BuildAimPoints( ent, eye, prefHeight, zMin, zMax, multi && needVisible, haveBone ? bonePos : nullptr, pts, kMaxPoints );
 
 		// First point (best first) that is in range, inside the cone and visible.
 		for( int k = 0; k < count; k++ )
@@ -263,20 +439,42 @@ bool FindBestTarget( cl_entity_t *me, const float eye[3], const float viewAngles
 			if( !AimMath::DirectionToAngles( eye, point, angles ) )
 				continue;
 			const float dist = AimMath::AngularDistance( viewAngles, angles );
-			if( dist >= best.distance )
+			const bool isLocked = ent->index == lockedIndex;
+			if( dist >= scanFov || ( dist >= best.distance && !isLocked ) )
 				continue;
 			if( needVisible && !IsVisible( eye, point, ent->index ) )
 				continue;
 
-			best.index = ent->index;
-			best.angles[0] = angles[0];
-			best.angles[1] = angles[1];
-			best.angles[2] = angles[2];
-			best.distance = dist;
-			best.farBlend = farBlend;
-			found = true;
+			Candidate hit;
+			hit.index = ent->index;
+			hit.angles[0] = angles[0];
+			hit.angles[1] = angles[1];
+			hit.angles[2] = angles[2];
+			hit.distance = dist;
+			hit.farBlend = farBlend;
+			if( isLocked )
+			{
+				locked = hit;
+				lockedFound = true;
+			}
+			if( dist < best.distance )
+			{
+				best = hit;
+				found = true;
+			}
 			break;
 		}
+	}
+
+	// Sticky target: keep the previous target unless another one is closer to the
+	// crosshair by more than the margin.
+	if( lockedFound && found && best.index != locked.index && best.distance >= locked.distance - lockMargin )
+		best = locked;
+
+	if( found )
+	{
+		g_lockIndex = best.index;
+		g_lockTime = now;
 	}
 	return found;
 }
@@ -322,6 +520,8 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3], const float 
 
 	if( mode <= 0 || best.distance > aimFov )
 		return false;
+	if( !WeaponAllowsAssist() ) // touch friction above still works with any weapon
+		return false;
 	if( Cv( c_trigger, 1.0f ) != 0.0f && !( buttons & IN_ATTACK ) )
 		return false;
 
@@ -349,44 +549,10 @@ bool ComputeAim( float frametime, int buttons, float viewAngles[3], const float 
 	viewAngles[1] = out[1];
 	return true;
 }
-} // namespace
 
-void AimAssist_Init()
+// Adjusts cmd->viewangles (and the engine view unless aim_silent is set).
+void ApplyAim( float frametime, usercmd_s *cmd )
 {
-	c_mode = CVAR_CREATE( "aim_mode", "0", FCVAR_ARCHIVE );
-	c_fov = CVAR_CREATE( "aim_fov", "10", FCVAR_ARCHIVE );
-	c_range = CVAR_CREATE( "aim_range", "0", FCVAR_ARCHIVE );
-	c_speed = CVAR_CREATE( "aim_speed", "12", FCVAR_ARCHIVE );
-	c_maxstep = CVAR_CREATE( "aim_maxstep", "0", FCVAR_ARCHIVE );
-	c_height = CVAR_CREATE( "aim_height", "0.75", FCVAR_ARCHIVE );
-	c_teamcheck = CVAR_CREATE( "aim_teamcheck", "1", FCVAR_ARCHIVE );
-	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
-	c_trigger = CVAR_CREATE( "aim_trigger", "1", FCVAR_ARCHIVE );
-	c_silent = CVAR_CREATE( "aim_silent", "0", FCVAR_ARCHIVE );
-	c_recoil = CVAR_CREATE( "aim_recoil", "1", FCVAR_ARCHIVE );
-	c_multipoint = CVAR_CREATE( "aim_multipoint", "1", FCVAR_ARCHIVE );
-	c_near_dist = CVAR_CREATE( "aim_near_dist", "0", FCVAR_ARCHIVE );
-	c_near_height = CVAR_CREATE( "aim_near_height", "0.55", FCVAR_ARCHIVE );
-	c_near_speed = CVAR_CREATE( "aim_near_speed", "0.5", FCVAR_ARCHIVE );
-	c_esp = CVAR_CREATE( "esp", "0", FCVAR_ARCHIVE );
-	c_esp_name = CVAR_CREATE( "esp_name", "1", FCVAR_ARCHIVE );
-	c_esp_dist = CVAR_CREATE( "esp_dist", "1", FCVAR_ARCHIVE );
-	c_esp_team = CVAR_CREATE( "esp_team", "0", FCVAR_ARCHIVE );
-	c_esp_range = CVAR_CREATE( "esp_range", "0", FCVAR_ARCHIVE );
-	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
-	c_friction_fov = CVAR_CREATE( "aim_friction_fov", "12", FCVAR_ARCHIVE );
-	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.35", FCVAR_ARCHIVE );
-}
-
-void AimAssist_PostCreateMove( float frametime, int active, usercmd_s *cmd )
-{
-	g_lookScale = 1.0f;
-	if( !active || !cmd || CL_IsDead() || g_iUser1 )
-	{
-		g_viewOff[0] = g_viewOff[1] = 0.0f;
-		return;
-	}
-
 	float *cmdAngles = (float *)cmd->viewangles;
 	const float original[3] = { cmdAngles[0], cmdAngles[1], cmdAngles[2] };
 	const bool silent = Cv( c_silent, 0.0f ) != 0.0f;
@@ -451,6 +617,117 @@ void AimAssist_PostCreateMove( float frametime, int active, usercmd_s *cmd )
 	cmdAngles[2] = sent[2];
 }
 
+// True if a shot from the eye along shotAngles (command angles + recoil punch) hits a valid
+// enemy player within aim_range. The trace uses the same studio box flag as IsVisible, so
+// it hits the player's box, not the exact model.
+bool ShotHitsEnemy( cl_entity_t *me, const float eye[3], const float shotAngles[3] )
+{
+	const float range = Cv( c_range, 0.0f );
+	const float reach = range > 0.0f ? range : kTriggerReach;
+	float fwd[3];
+	AimMath::AngleToForward( shotAngles, fwd );
+	float end[3] = { eye[0] + fwd[0] * reach, eye[1] + fwd[1] * reach, eye[2] + fwd[2] * reach };
+	if( !AimMath::IsFinite3( end ) )
+		return false;
+
+	pmtrace_t tr;
+	gEngfuncs.pEventAPI->EV_SetTraceHull( 2 ); // point hull
+	gEngfuncs.pEventAPI->EV_PlayerTrace( const_cast<float *>( eye ), end, PM_STUDIO_BOX, -1, &tr );
+	if( tr.fraction >= 1.0f )
+		return false;
+
+	const int maxClients = gEngfuncs.GetMaxClients();
+	const int idx = gEngfuncs.pEventAPI->EV_IndexFromTrace( &tr );
+	if( idx < 1 || idx > maxClients )
+		return false;
+	return IsValidTarget( me, gEngfuncs.GetEntityByIndex( idx ), maxClients, Cv( c_teamcheck, 1.0f ) != 0.0f );
+}
+
+// aim_triggerbot: sets IN_ATTACK on the command while the shot direction is on an enemy.
+// Pistols get the button every other command so they fire one shot per tap.
+void ApplyTriggerbot( usercmd_s *cmd )
+{
+	if( Cv( c_triggerbot, 0.0f ) == 0.0f || !WeaponAllowsAssist() )
+	{
+		g_triggerPhase = 0;
+		return;
+	}
+	cl_entity_t *me = gEngfuncs.GetLocalPlayer();
+	float eye[3];
+	if( !me || !GetEyePosition( me, eye ) )
+	{
+		g_triggerPhase = 0;
+		return;
+	}
+
+	const float *cmdAngles = (const float *)cmd->viewangles;
+	const float shot[3] = { cmdAngles[0] + g_punch[0], AimMath::NormalizeAngle( cmdAngles[1] + g_punch[1] ), 0.0f };
+	if( !AimMath::IsFinite3( shot ) || !ShotHitsEnemy( me, eye, shot ) )
+	{
+		g_triggerPhase = 0;
+		return;
+	}
+
+	if( WeaponIsPistol() )
+	{
+		g_triggerPhase ^= 1;
+		if( g_triggerPhase )
+			cmd->buttons |= IN_ATTACK;
+	}
+	else
+	{
+		cmd->buttons |= IN_ATTACK;
+	}
+}
+} // namespace
+
+void AimAssist_Init()
+{
+	c_mode = CVAR_CREATE( "aim_mode", "0", FCVAR_ARCHIVE );
+	c_fov = CVAR_CREATE( "aim_fov", "10", FCVAR_ARCHIVE );
+	c_range = CVAR_CREATE( "aim_range", "0", FCVAR_ARCHIVE );
+	c_speed = CVAR_CREATE( "aim_speed", "12", FCVAR_ARCHIVE );
+	c_maxstep = CVAR_CREATE( "aim_maxstep", "0", FCVAR_ARCHIVE );
+	c_height = CVAR_CREATE( "aim_height", "0.75", FCVAR_ARCHIVE );
+	c_teamcheck = CVAR_CREATE( "aim_teamcheck", "1", FCVAR_ARCHIVE );
+	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
+	c_trigger = CVAR_CREATE( "aim_trigger", "1", FCVAR_ARCHIVE );
+	c_silent = CVAR_CREATE( "aim_silent", "0", FCVAR_ARCHIVE );
+	c_recoil = CVAR_CREATE( "aim_recoil", "1", FCVAR_ARCHIVE );
+	c_multipoint = CVAR_CREATE( "aim_multipoint", "1", FCVAR_ARCHIVE );
+	c_near_dist = CVAR_CREATE( "aim_near_dist", "0", FCVAR_ARCHIVE );
+	c_near_height = CVAR_CREATE( "aim_near_height", "0.55", FCVAR_ARCHIVE );
+	c_near_speed = CVAR_CREATE( "aim_near_speed", "0.5", FCVAR_ARCHIVE );
+	c_esp = CVAR_CREATE( "esp", "0", FCVAR_ARCHIVE );
+	c_esp_name = CVAR_CREATE( "esp_name", "1", FCVAR_ARCHIVE );
+	c_esp_dist = CVAR_CREATE( "esp_dist", "1", FCVAR_ARCHIVE );
+	c_esp_team = CVAR_CREATE( "esp_team", "0", FCVAR_ARCHIVE );
+	c_esp_range = CVAR_CREATE( "esp_range", "0", FCVAR_ARCHIVE );
+	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
+	c_friction_fov = CVAR_CREATE( "aim_friction_fov", "12", FCVAR_ARCHIVE );
+	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.35", FCVAR_ARCHIVE );
+	c_weaponfilter = CVAR_CREATE( "aim_weaponfilter", "1", FCVAR_ARCHIVE );
+	c_bone = CVAR_CREATE( "aim_bone", "2", FCVAR_ARCHIVE );
+	c_lock = CVAR_CREATE( "aim_lock", "1", FCVAR_ARCHIVE );
+	c_lock_margin = CVAR_CREATE( "aim_lock_margin", "3", FCVAR_ARCHIVE );
+	c_triggerbot = CVAR_CREATE( "aim_triggerbot", "0", FCVAR_ARCHIVE );
+	c_debug = CVAR_CREATE( "aim_debug", "0", FCVAR_ARCHIVE );
+}
+
+void AimAssist_PostCreateMove( float frametime, int active, usercmd_s *cmd )
+{
+	g_lookScale = 1.0f;
+	if( !active || !cmd || CL_IsDead() || g_iUser1 )
+	{
+		g_viewOff[0] = g_viewOff[1] = 0.0f;
+		g_triggerPhase = 0;
+		return;
+	}
+
+	ApplyAim( frametime, cmd );
+	ApplyTriggerbot( cmd );
+}
+
 void AimAssist_SetPunch( const float *punchangle )
 {
 	for( int i = 0; i < 3; i++ )
@@ -463,6 +740,85 @@ void AimAssist_SetPunch( const float *punchangle )
 float AimAssist_LookScale()
 {
 	return g_lookScale;
+}
+
+void AimAssist_SetWeapon( const char *classname )
+{
+	if( !classname || classname[0] == '\0' || std::strlen( classname ) >= sizeof( g_weaponName ) )
+	{
+		g_weaponName[0] = '\0';
+		return;
+	}
+	if( Cv( c_debug, 0.0f ) != 0.0f && std::strcmp( classname, g_weaponName ) != 0 )
+	{
+		char text[128];
+		snprintf( text, sizeof( text ), "aim: weapon %s (%s)\n", classname, NameInList( classname, kNonGunNames, kNonGunCount ) ? "not a gun" : "gun" );
+		gEngfuncs.pfnConsolePrint( text );
+	}
+	snprintf( g_weaponName, sizeof( g_weaponName ), "%s", classname );
+}
+
+// Stores the head, chest and stomach hitbox centres of one player in world space, from the
+// bones the studio renderer just computed. boneTransform is MAXSTUDIOBONES matrices of
+// 3 x 4 floats (the renderer's bone transform array). Rejects anything implausible.
+void AimAssist_CaptureHitboxes( int entIndex, const void *studioHeader, const float *boneTransform )
+{
+	if( entIndex < 1 || entIndex > MAX_PLAYERS || !studioHeader || !boneTransform )
+		return;
+	if( !HitGroupsConfigured() )
+	{
+		WarnOnce( g_warnedHitgroup, "aim_bone: hitgroup ids are not configured (see kHitGroup* in aim_assist.cpp), using hull points\n" );
+		return;
+	}
+
+	const studiohdr_t *hdr = (const studiohdr_t *)studioHeader;
+	if( hdr->numhitboxes <= 0 || hdr->numhitboxes > kMaxHitboxes || hdr->hitboxindex <= 0 )
+		return;
+	if( hdr->numbones <= 0 || hdr->numbones > MAXSTUDIOBONES )
+		return;
+
+	const mstudiobbox_t *boxes = (const mstudiobbox_t *)( (const unsigned char *)hdr + hdr->hitboxindex );
+
+	HitboxSnapshot snap;
+	std::memset( &snap, 0, sizeof( snap ) );
+	bool any = false;
+	for( int i = 0; i < hdr->numhitboxes; i++ )
+	{
+		const mstudiobbox_t &b = boxes[i];
+		int slot = -1;
+		if( b.group == kHitGroupHead )
+			slot = 0;
+		else if( b.group == kHitGroupChest )
+			slot = 1;
+		else if( b.group == kHitGroupStomach )
+			slot = 2;
+		if( slot < 0 || snap.valid[slot] )
+			continue;
+		if( b.bone < 0 || b.bone >= hdr->numbones )
+			continue;
+
+		const float cx = ( b.bbmin[0] + b.bbmax[0] ) * 0.5f;
+		const float cy = ( b.bbmin[1] + b.bbmax[1] ) * 0.5f;
+		const float cz = ( b.bbmin[2] + b.bbmax[2] ) * 0.5f;
+		const float *m = boneTransform + b.bone * 12;
+		float w[3];
+		for( int r = 0; r < 3; r++ )
+			w[r] = m[r * 4 + 0] * cx + m[r * 4 + 1] * cy + m[r * 4 + 2] * cz + m[r * 4 + 3];
+		if( !AimMath::IsFinite3( w ) )
+			continue;
+
+		snap.pos[slot][0] = w[0];
+		snap.pos[slot][1] = w[1];
+		snap.pos[slot][2] = w[2];
+		snap.valid[slot] = true;
+		any = true;
+	}
+	if( !any )
+		return;
+
+	snap.time = gEngfuncs.GetClientTime();
+	g_hitboxes[entIndex] = snap;
+	g_everCaptured = true;
 }
 
 // Boxes, names and distance on live players. Called once per HUD redraw.
@@ -564,7 +920,7 @@ void AimAssist_DrawESP()
 			if( !name )
 				name = "";
 			if( showName && showDist )
-								snprintf( text, sizeof( text ), "%s  %d", name, (int)dist );
+				snprintf( text, sizeof( text ), "%s  %d", name, (int)dist );
 			else if( showName )
 				snprintf( text, sizeof( text ), "%s", name );
 			else
