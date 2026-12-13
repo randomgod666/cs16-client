@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 static cvar_t *c_id_rotate    = nullptr;
 static cvar_t *c_id_prefix    = nullptr;
@@ -92,7 +93,7 @@ void Identity_InstallHooks()
 void Identity_Init()
 {
     c_id_rotate    = CVAR_CREATE("id_rotate",    "0",      FCVAR_ARCHIVE);
-    c_id_prefix    = CVAR_CREATE("id_prefix",    "player", FCVAR_ARCHIVE);
+    c_id_prefix    = CVAR_CREATE("id_prefix",    "player", FCVAR_ARCHIVE); srand((unsigned int)time(NULL));
     c_id_reconnect = CVAR_CREATE("id_reconnect", "0",      FCVAR_ARCHIVE);
 
     Identity_GenerateUid();
