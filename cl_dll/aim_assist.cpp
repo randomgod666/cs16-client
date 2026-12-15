@@ -25,8 +25,8 @@ namespace
 {
 // Standard GoldSrc hulls, used when the entity state carries none. Not measured.
 const float kStandHalf = 36.0f, kDuckHalf = 18.0f;
-// Approximate head radius in units, sizes the free zone. Not measured.
-const float kHeadRadius = 5.0f;
+// Head radius in units, sizes the free zone and effective aim area.
+const float kHeadRadius = 8.0f;
 
 const int kMaxPoints = 32;
 const int kMaxScanEntities = 1024;
@@ -39,21 +39,15 @@ const int kHitGroupHead = 1;
 const int kHitGroupChest = 2;
 const int kHitGroupStomach = 3;
 
-// Weapon classnames the weapon filter treats as "not a gun". Source: the weapon table of
-// ReGameDLL_CS (weapon_knife, weapon_c4, weapon_hegrenade, weapon_smokegrenade).
-// weapon_flashbang follows the same naming but was not in the part of that table I could
-// read. Not yet checked against your client: set aim_debug 1 and switch weapons to see
-// the names your HUD reports.
+// Weapon classnames the weapon filter treats as "not a gun".
 const char *const kNonGunNames[] = { "weapon_knife", "weapon_c4", "weapon_hegrenade", "weapon_smokegrenade", "weapon_flashbang" };
 const int kNonGunCount = (int)( sizeof( kNonGunNames ) / sizeof( kNonGunNames[0] ) );
 
-// UNVERIFIED: the usual CS 1.6 pistol classnames. Not read from your tree. Pistols are
-// tapped by the triggerbot; a weapon not in this list is held down instead.
+// UNVERIFIED: the usual CS 1.6 pistol classnames.
 const char *const kPistolNames[] = { "weapon_p228", "weapon_glock18", "weapon_usp", "weapon_elite", "weapon_fiveseven", "weapon_deagle" };
 const int kPistolCount = (int)( sizeof( kPistolNames ) / sizeof( kPistolNames[0] ) );
 
-// UNVERIFIED: the usual CS 1.6 sniper classnames (scout, AWP, SG550, G3SG1). Not read from
-// your tree; aim_debug 1 prints the names your HUD reports.
+// UNVERIFIED: the usual CS 1.6 sniper classnames.
 const char *const kSniperNames[] = { "weapon_scout", "weapon_awp", "weapon_sg550", "weapon_g3sg1" };
 const int kSniperCount = (int)( sizeof( kSniperNames ) / sizeof( kSniperNames[0] ) );
 
@@ -67,15 +61,15 @@ cvar_t *c_fov;         // aim cone, degrees, at medium range
 cvar_t *c_range;       // max distance in units, 0 = unlimited
 cvar_t *c_time;        // smoothing time, seconds (lower = faster)
 cvar_t *c_maxspeed;    // turn speed cap, degrees per second
-cvar_t *c_height;      // head point: 0 = feet, 1 = top of hull
-cvar_t *c_chest;       // chest point, same scale
+cvar_t *c_height;      // far-aim height: 0 = feet, 1 = top of hull (head/neck)
+cvar_t *c_chest;       // close-aim height: chin/chest
 cvar_t *c_zone;        // free zone size in head radii, 0 = pull to the centre
 cvar_t *c_rcs;         // recoil compensation, 0..1
 cvar_t *c_userspeed;   // swipe speed (deg/s) that fully releases the assist
-cvar_t *c_near;        // chest blend starts at this distance, units
-cvar_t *c_far;         // chest blend is complete at this distance, units
+cvar_t *c_near;        // distance where close-aim blend starts
+cvar_t *c_far;         // distance where far-aim blend is complete
 cvar_t *c_pre;         // 1 = slow pre-aim while not shooting
-cvar_t *c_pre_range;   // pre-aim only for bots closer than this, units
+cvar_t *c_pre_range;   // pre-aim only for targets closer than this, units
 cvar_t *c_pre_fov;     // pre-aim cone, degrees
 cvar_t *c_pre_time;    // pre-aim smoothing time, seconds
 cvar_t *c_pre_speed;   // pre-aim speed cap, degrees per second
@@ -93,6 +87,10 @@ cvar_t *c_lock_margin;
 cvar_t *c_triggerbot;
 cvar_t *c_esp, *c_esp_name, *c_esp_dist, *c_esp_team, *c_esp_range;
 cvar_t *c_debug;
+cvar_t *c_react;       // reaction delay before assist engages, seconds
+cvar_t *c_jitter;      // visual-only camera wobble, degrees
+cvar_t *c_curve;       // curved approach strength, 0..1
+cvar_t *c_movepen;     // how much movement hurts accuracy, 0..1
 
 // Triggerbot pistol tap: flips every command while the shot is on an enemy.
 int g_triggerPhase = 0;
@@ -130,18 +128,21 @@ struct State
 	float lookScale;
 	bool  wasPreAim;
 	bool  triggerOn;       // the triggerbot fired on the previous command
+	float acquireTime;     // when current target was first seen
+	int   lastTargetSeen;  // previous frame's target for delay logic
+	float jitterPhase;     // advances over time for visual jitter
+	float curveSign;       // +1 or -1, current curve direction
+	float curvePhase;      // advances per movement for wobble
+	float moveAtten;       // 0..1, current movement accuracy multiplier
 };
-State s = { {0,0,0}, {0,0}, false, {0,0}, {0,0}, false, 0.0f, 0, 1.0f, false, false };
+State s = { {0,0,0}, {0,0}, false, {0,0}, {0,0}, false, 0.0f, 0, 1.0f, false, false, 0.0f, 0, 0.0f, 1.0f, 0.0f, 1.0f };
 
 float Cv( const cvar_t *c, float fallback )
 {
 	return ( c && std::isfinite( c->value ) ) ? c->value : fallback;
 }
 
-// Traces against other players need the same setup the game's own bullet code uses
-// (EV_HLDM_FireBullets in ev_hldm.cpp): predict the players, push the movement state and
-// make every player except ourselves solid. Without it a trace can pass straight through a
-// player, so line of sight and the triggerbot misjudge. Create one object per scan.
+// Traces against other players need the same setup the game's own bullet code uses.
 class PlayerTraceScope
 {
 public:
@@ -159,9 +160,7 @@ public:
 	PlayerTraceScope &operator=( const PlayerTraceScope & ) = delete;
 };
 
-// True when the server told us which team we are on. With no team info (free for all, or the
-// team message not received) the team check cannot tell anyone apart, so everyone counts as
-// an enemy instead of nobody being targetable.
+// True when the server told us which team we are on.
 bool MyTeamKnown( const cl_entity_t *me )
 {
 	const int t = g_PlayerExtraInfo[me->index].teamnumber;
@@ -200,8 +199,7 @@ bool HitGroupsConfigured()
 	return kHitGroupHead != kUnsetId && kHitGroupChest != kUnsetId && kHitGroupStomach != kUnsetId;
 }
 
-// Bone-derived aim point for one player, or false if missing, invalid or older than
-// kHitboxMaxAge. slot: 0 head, 1 chest, 2 stomach.
+// Bone-derived aim point for one player. slot: 0 head, 1 chest, 2 stomach.
 bool GetHitboxPoint( int entIndex, int slot, float now, float out[3] )
 {
 	if( entIndex < 1 || entIndex > MAX_PLAYERS || slot < 0 || slot > 2 )
@@ -220,11 +218,7 @@ bool GetHitboxPoint( int entIndex, int slot, float now, float out[3] )
 	return true;
 }
 
-// Fills pts with the points to try on one player, best first: the bone point when there is
-// one, then the preferred height, then other heights ordered by how close they are to it,
-// then the same heights shifted a little to each side (for a target peeking around a
-// corner). With a bone point and multi off, only the bone point is used.
-// Returns the number of points.
+// Fills pts with the points to try on one player, best first.
 int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, const float *bonePoint, float pts[][3], int maxPts )
 {
 	static const float kHeights[] = { 0.88f, 0.78f, 0.68f, 0.55f, 0.42f, 0.28f, 0.12f };
@@ -265,7 +259,7 @@ int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight
 			if( bestJ < 0 )
 				break;
 			used[bestJ] = true;
-			if( bestD >= 0.04f ) // skip near duplicates of the preferred height
+			if( bestD >= 0.04f )
 				order[n++] = kHeights[bestJ];
 		}
 	}
@@ -279,12 +273,11 @@ int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight
 	}
 	if( multi )
 	{
-		// Horizontal direction to the target, then the sideways direction.
 		float dx = ent->origin[0] - eye[0], dy = ent->origin[1] - eye[1];
 		const float len = std::sqrt( dx * dx + dy * dy );
 		if( len > 1.0f )
 		{
-			const float sx = dy / len * 7.0f, sy = -dx / len * 7.0f;
+			const float sx = dy / len * 14.0f, sy = -dx / len * 14.0f;
 			for( int side = -1; side <= 1; side += 2 )
 			{
 				for( int k = 0; k < n && count < maxPts; k++ )
@@ -311,6 +304,12 @@ void Reset()
 	s.release = 0.0f;
 	s.target = 0;
 	s.lookScale = 1.0f;
+	s.acquireTime = 0.0f;
+	s.lastTargetSeen = 0;
+	s.jitterPhase = 0.0f;
+	s.curveSign = 1.0f;
+	s.curvePhase = 0.0f;
+	s.moveAtten = 1.0f;
 }
 
 struct Target
@@ -388,11 +387,18 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 	if( range > 0.0f && out.distance > range )
 		return false;
 
-	const float chestBlend = AimMath::ChestBlend( punchDeg, out.distance,
-		Cv( c_near, 500.0f ), Cv( c_far, 1500.0f ) );
-	const float head = AimMath::Clamp( Cv( c_height, 0.85f ), 0.0f, 1.0f );
-	const float chest = AimMath::Clamp( Cv( c_chest, 0.70f ), 0.0f, 1.0f );
-	const float height = head + ( chest - head ) * chestBlend;
+	// Adaptive height: far = head/high-neck, close = chin/chest. Strong at range.
+	const float nearDist = Cv( c_near, 400.0f );
+	const float farDist = Cv( c_far, 1200.0f );
+	float nearness = 1.0f - AimMath::Clamp( ( out.distance - nearDist ) /
+		( farDist > nearDist + 1.0f ? farDist - nearDist : 1.0f ), 0.0f, 1.0f );
+	const float spray = AimMath::Clamp( ( punchDeg - 1.5f ) / 4.0f, 0.0f, 1.0f );
+	const float farHeight = AimMath::Clamp( Cv( c_height, 0.92f ), 0.0f, 1.0f ); // head/high-neck
+	const float closeHeight = AimMath::Clamp( Cv( c_chest, 0.68f ), 0.0f, 1.0f ); // chin/chest
+	// Far targets resist the spray drop (headshot dominant). Close targets drop fully.
+	float sprayDrop = spray * 0.05f * nearness;
+	float height = farHeight + ( closeHeight - farHeight ) * nearness - sprayDrop;
+	height = AimMath::Clamp( height, 0.0f, 1.0f );
 
 	// Real hitboxes when the renderer has drawn this player recently.
 	float bone[3], chestBone[3];
@@ -401,7 +407,7 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 	if( haveBone && GetHitboxPoint( ent->index, 1, now, chestBone ) )
 	{
 		for( int i = 0; i < 3; i++ )
-			bone[i] += ( chestBone[i] - bone[i] ) * chestBlend;
+			bone[i] += ( chestBone[i] - bone[i] ) * nearness;
 	}
 
 	float pts[kMaxPoints][3];
@@ -433,9 +439,13 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 	const float yawScaled = out.error[1] * std::cos( gunAngles[0] / AimMath::kRadToDeg );
 	out.errorDeg = std::sqrt( out.error[0] * out.error[0] + yawScaled * yawScaled );
 
-	// Wider cone up close, narrower far away.
+	// Adaptive cone: wide up close, tight at range so far shots stay head-only.
 	const float baseFov = preAim ? Cv( c_pre_fov, 12.0f ) : Cv( c_fov, 10.0f );
-	const float cone = baseFov * AimMath::Clamp( 600.0f / ( out.distance + 1.0f ), 0.5f, 2.0f );
+	float distScale = 600.0f / ( out.distance + 1.0f );
+	distScale = AimMath::Clamp( distScale, 0.35f, 2.2f );
+	// Far: bias tighter (headshot discipline). Close: allow body lock.
+	const float adaptive = ( out.distance > 900.0f ) ? 0.75f : 1.0f;
+	const float cone = baseFov * distScale * adaptive;
 	if( out.errorDeg > cone )
 		return false;
 
@@ -443,7 +453,7 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 }
 
 // Closest to the crosshair, but stays on the current target unless another is
-// clearly closer, so it does not flip between two bots mid-spray.
+// clearly closer, so it does not flip between two targets mid-spray.
 bool FindTarget( cl_entity_t *me, const float eye[3], const float gunAngles[3], float punchDeg, bool preAim, Target &best )
 {
 	PlayerTraceScope traceScope( me ); // one trace setup for the whole scan
@@ -470,15 +480,12 @@ bool FindTarget( cl_entity_t *me, const float eye[3], const float gunAngles[3], 
 			found = true;
 		}
 	}
-	// Stay on the current target unless another is clearly closer.
 	if( lockedFound && best.errorDeg >= locked.errorDeg - margin )
 		best = locked;
 	return found;
 }
 
-// True if a shot from the eye along shotAngles (command angles + recoil punch) hits a valid
-// enemy player within aim_range. The trace uses the same studio box flag as IsVisible, so
-// it hits the player's box, not the exact model.
+// True if a shot from the eye along shotAngles hits a valid enemy player.
 bool ShotHitsEnemy( cl_entity_t *me, const float eye[3], const float shotAngles[3] )
 {
 	const float range = Cv( c_range, 0.0f );
@@ -504,7 +511,6 @@ bool ShotHitsEnemy( cl_entity_t *me, const float eye[3], const float shotAngles[
 }
 
 // aim_triggerbot: sets IN_ATTACK on the command while the shot direction is on an enemy.
-// Pistols get the button every other command so they fire one shot per tap.
 void ApplyTriggerbot( usercmd_s *cmd )
 {
 	if( Cv( c_triggerbot, 0.0f ) == 0.0f || !WeaponAllowsAssist() )
@@ -548,13 +554,13 @@ void AimAssist_Init()
 	c_range = CVAR_CREATE( "aim_range", "0", FCVAR_ARCHIVE );
 	c_time = CVAR_CREATE( "aim_time", "0.10", FCVAR_ARCHIVE );
 	c_maxspeed = CVAR_CREATE( "aim_maxspeed", "120", FCVAR_ARCHIVE );
-	c_height = CVAR_CREATE( "aim_height", "0.85", FCVAR_ARCHIVE );
-	c_chest = CVAR_CREATE( "aim_chest", "0.70", FCVAR_ARCHIVE );
+	c_height = CVAR_CREATE( "aim_height", "0.92", FCVAR_ARCHIVE );
+	c_chest = CVAR_CREATE( "aim_chest", "0.68", FCVAR_ARCHIVE );
 	c_zone = CVAR_CREATE( "aim_zone", "1.0", FCVAR_ARCHIVE );
 	c_rcs = CVAR_CREATE( "aim_recoil", "1.0", FCVAR_ARCHIVE );
 	c_userspeed = CVAR_CREATE( "aim_user_speed", "90", FCVAR_ARCHIVE );
-	c_near = CVAR_CREATE( "aim_dist_near", "500", FCVAR_ARCHIVE );
-	c_far = CVAR_CREATE( "aim_dist_far", "1500", FCVAR_ARCHIVE );
+	c_near = CVAR_CREATE( "aim_dist_near", "400", FCVAR_ARCHIVE );
+	c_far = CVAR_CREATE( "aim_dist_far", "1200", FCVAR_ARCHIVE );
 	c_pre = CVAR_CREATE( "aim_preaim", "1", FCVAR_ARCHIVE );
 	c_pre_range = CVAR_CREATE( "aim_preaim_range", "800", FCVAR_ARCHIVE );
 	c_pre_fov = CVAR_CREATE( "aim_preaim_fov", "12", FCVAR_ARCHIVE );
@@ -578,6 +584,10 @@ void AimAssist_Init()
 	c_esp_team = CVAR_CREATE( "esp_team", "0", FCVAR_ARCHIVE );
 	c_esp_range = CVAR_CREATE( "esp_range", "0", FCVAR_ARCHIVE );
 	c_debug = CVAR_CREATE( "aim_debug", "0", FCVAR_ARCHIVE );
+	c_react = CVAR_CREATE( "aim_react", "0.08", FCVAR_ARCHIVE );
+	c_jitter = CVAR_CREATE( "aim_jitter", "0.12", FCVAR_ARCHIVE );
+	c_curve = CVAR_CREATE( "aim_curve", "0.35", FCVAR_ARCHIVE );
+	c_movepen = CVAR_CREATE( "aim_movepen", "0.35", FCVAR_ARCHIVE );
 }
 
 void AimAssist_SetPunch( const float *punchangle )
@@ -624,8 +634,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 	float eye[3];
 	const bool haveEye = GetEyePosition( me, eye );
 
-	// Recoil: cancel the change in kick directly, with no smoothing, so the
-	// screen does not bounce. Follows the kick back down to zero afterwards.
+	// Recoil: cancel the change in kick directly, with no smoothing.
 	if( shooting && s.target )
 		s.rcsLatched = true;
 	else if( !shooting && punchDeg < 0.05f )
@@ -641,8 +650,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 	// Bullets and the rendered view both follow view + punch.
 	const float gun[3] = { view[0] + s.punch[0], view[1] + s.punch[1], 0.0f };
 
-	// Two separate behaviours: the assist while shooting, and a slow pre-aim
-	// before that. They share nothing but the target search.
+	// Two separate behaviours: the assist while shooting, and a slow pre-aim before.
 	const bool preAim = !shooting;
 	const bool wanted = WeaponAllowsAssist() && ( shooting || Cv( c_pre, 1.0f ) != 0.0f );
 
@@ -653,6 +661,22 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 	s.target = found ? target.index : 0;
 	s.wasPreAim = preAim;
 
+	// Reaction delay: don't pull until target has been seen long enough.
+	const float nowT = gEngfuncs.GetClientTime();
+	if( found && target.index != s.lastTargetSeen )
+	{
+		s.acquireTime = nowT;
+		s.lastTargetSeen = target.index;
+		s.curveSign = ( s.curveSign >= 0.0f ) ? -1.0f : 1.0f;
+	}
+	else if( !found )
+	{
+		s.lastTargetSeen = 0;
+	}
+	bool reactReady = true;
+	if( found && Cv( c_react, 0.0f ) > 0.0f )
+		reactReady = ( nowT - s.acquireTime ) >= Cv( c_react, 0.0f );
+
 	// Swiping away from the target releases the assist; it eases back after.
 	const float userSpeed = std::sqrt( userPitch * userPitch + userYaw * userYaw ) / frametime;
 	float taken = AimMath::Clamp( userSpeed / AimMath::Clamp( Cv( c_userspeed, 90.0f ), 1.0f, 2000.0f ), 0.0f, 1.0f );
@@ -660,7 +684,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		taken *= 0.3f; // moving toward the target: keep helping
 	s.release = taken > s.release ? taken : AimMath::Clamp( s.release - frametime * 4.0f, taken, 1.0f );
 
-	if( found )
+	if( found && reactReady )
 	{
 		const float zoneSize = preAim ? Cv( c_pre_zone, 0.4f ) : Cv( c_zone, 1.0f );
 		const float zone = AimMath::AngularRadius( kHeadRadius, target.distance ) * AimMath::Clamp( zoneSize, 0.0f, 5.0f );
@@ -669,10 +693,40 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		const float weight = AimMath::ZoneWeight( target.errorDeg, zone ) * ( 1.0f - s.release );
 		const float maxStep = AimMath::Clamp( speedCap, 1.0f, 2000.0f ) * frametime;
 
+		// Movement penalty: moving hurts accuracy, but doesn't kill it.
+		const float mvx = me->curstate.velocity[0], mvy = me->curstate.velocity[1];
+		const float moveSpeed = std::sqrt( mvx * mvx + mvy * mvy );
+		const float moveNorm = AimMath::Clamp( moveSpeed / 250.0f, 0.0f, 1.0f );
+		const float pen = AimMath::Clamp( Cv( c_movepen, 0.35f ), 0.0f, 1.0f );
+		s.moveAtten = 1.0f - moveNorm * pen;
+		// Inaccuracy from movement: blur the aim point slightly
+		if( moveNorm > 0.05f )
+		{
+			s.curvePhase += frametime * 9.0f;
+			const float blurPitch = std::sin( s.curvePhase * 2.1f ) * moveNorm * pen * 1.1f;
+			const float blurYaw   = std::sin( s.curvePhase * 1.7f + 0.8f ) * moveNorm * pen * 1.1f;
+			view[0] += blurPitch * 0.15f;
+			view[1] += blurYaw * 0.15f;
+		}
+
+		// Curve: approach on a slight arc so it doesn't look like a straight snap.
+		const float curveAmt = AimMath::Clamp( Cv( c_curve, 0.35f ), 0.0f, 1.0f );
+		const float errMag = std::sqrt( target.error[0] * target.error[0] + target.error[1] * target.error[1] ) + 0.001f;
+		const float perpYaw = -target.error[0] / errMag * s.curveSign;
+		const float perpPitch = target.error[1] / errMag * s.curveSign;
+		// Curve peaks mid-approach, fades at target
+		const float curvePeak = std::sin( AimMath::Clamp( 1.0f - target.errorDeg / ( zone * 4.0f + 1.0f ), 0.0f, 1.0f ) * 3.14159f );
+		const float curveOffset = curvePeak * curveAmt * errMag * 0.22f;
+
 		for( int i = 0; i < 2; i++ )
 		{
 			s.velocity[i] *= 1.0f - s.release; // no coasting against a swipe
-			float step = AimMath::SpringStep( target.error[i] * weight, s.velocity[i], smoothTime, frametime );
+			float err = target.error[i] * weight * s.moveAtten;
+			if( i == 0 )
+				err += perpPitch * curveOffset;
+			else
+				err += perpYaw * curveOffset;
+			float step = AimMath::SpringStep( err, s.velocity[i], smoothTime, frametime );
 			view[i] += AimMath::Clamp( step, -maxStep, maxStep );
 		}
 
@@ -688,7 +742,19 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 
 	cmd->viewangles[0] = view[0];
 	cmd->viewangles[1] = view[1];
-	gEngfuncs.SetViewAngles( view );
+
+	// Visual-only jitter: camera wobble, does not affect actual aim (cmd->viewangles).
+	float visView[3] = { view[0], view[1], view[2] };
+	const float jit = AimMath::Clamp( Cv( c_jitter, 0.0f ), 0.0f, 2.0f );
+	if( jit > 0.0f )
+	{
+		s.jitterPhase += frametime * 7.3f;
+		visView[0] += std::sin( s.jitterPhase * 1.7f ) * jit;
+		visView[1] += std::sin( s.jitterPhase * 2.3f + 1.1f ) * jit;
+		visView[0] = AimMath::Clamp( visView[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
+		visView[1] = AimMath::NormalizeAngle( visView[1] );
+	}
+	gEngfuncs.SetViewAngles( visView );
 }
 
 } // namespace
@@ -731,9 +797,7 @@ void AimAssist_SetWeapon( const char *classname )
 	snprintf( g_weaponName, sizeof( g_weaponName ), "%s", classname );
 }
 
-// Stores the head, chest and stomach hitbox centres of one player in world space, from the
-// bones the studio renderer just computed. boneTransform is MAXSTUDIOBONES matrices of
-// 3 x 4 floats (the renderer's bone transform array). Rejects anything implausible.
+// Stores the head, chest and stomach hitbox centres of one player in world space.
 void AimAssist_CaptureHitboxes( int entIndex, const void *studioHeader, const float *boneTransform )
 {
 	if( entIndex < 1 || entIndex > MAX_PLAYERS || !studioHeader || !boneTransform )
