@@ -738,6 +738,14 @@ void DLLEXPORT CL_CreateMove ( float frametime, struct usercmd_s *cmd, int activ
 	if ( GetClientVoice()->IsInSquelchMode() )
 		cmd->buttons &= ~IN_ATTACK;
 
+		// Auto-stop: while firing, stop sending movement so the player slows down
+	// and the shot uses standing accuracy. Toggle with the cl_autostop cvar.
+	if ( active && cl_autostop && cl_autostop->value != 0.0f && ( cmd->buttons & IN_ATTACK ) )
+	{
+		cmd->forwardmove = 0.0f;
+		cmd->sidemove = 0.0f;
+	}
+
 	// Using joystick?
 	if ( in_joystick->value )
 	{
