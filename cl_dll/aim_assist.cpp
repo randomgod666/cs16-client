@@ -682,7 +682,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		s.lastTargetSeen = target.index;
 		// random extra 0..aim_hesitate seconds
 		const float hmax = AimMath::Clamp( Cv( c_hesitate, 0.06f ), 0.0f, 0.5f );
-		const float r = std::fmod( std::fabs( std::sin( nowT * 127.31f + target.index * 3.7f ) ) * 91.7f, 1.0f );
+		const float r = std::fmod( (std::fabs)( std::sin( nowT * 127.31f + target.index * 3.7f ) ) * 91.7f, 1.0f );
 		s.hesitateUntil = nowT + hmax * r;
 		// schedule a small overshoot on a random axis
 		const float ov = AimMath::Clamp( Cv( c_overshoot, 0.8f ), 0.0f, 3.0f );
