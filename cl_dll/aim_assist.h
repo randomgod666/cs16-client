@@ -1,39 +1,106 @@
-// Client-side aim assist for cs16-client (cl_dll).
-// Modes: smooth, snap, plus touch friction (look slowdown over a target),
-// weapon filter, sticky target, hitbox aiming and a triggerbot.
+// Pure math for the aim assist. No engine or game dependencies, so it can be
+// checked in isolation. Coordinate system: Quake/GoldSrc. X forward, Y left,
+// Z up, angles in degrees as [pitch, yaw, roll], positive pitch looks DOWN.
 #pragma once
 
-struct usercmd_s;
+#include <cmath>
 
-// Registers the aim_* cvars. Call once from CHud::Init (hud.cpp).
-void AimAssist_Init();
+namespace AimMath
+{
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kRadToDeg = 180.0f / kPi;
+constexpr float kMaxPitch = 89.0f;
 
-// Call at the very end of CL_CreateMove (input.cpp), after the usercmd has
-// been filled in. Adjusts cmd->viewangles (and the engine view unless
-// aim_silent is set), then runs the triggerbot on the final angles. Also
-// refreshes the friction value used by AimAssist_LookScale().
-void AimAssist_PostCreateMove( float frametime, int active, struct usercmd_s *cmd );
+inline float Clamp( float v, float lo, float hi )
+{
+	return v < lo ? lo : ( v > hi ? hi : v );
+}
 
-// Receives the server recoil punch angle (vec3, degrees). Call every frame from
-// V_CalcNormalRefdef (view.cpp) with pparams->punchangle.
-void AimAssist_SetPunch( const float *punchangle );
+inline bool IsFinite3( const float v[3] )
+{
+	return std::isfinite( v[0] ) && std::isfinite( v[1] ) && std::isfinite( v[2] );
+}
 
-// Multiplier for touch look deltas, 1.0 when no friction applies.
-// Use in FWGSInput::IN_ClientLookEvent (input_xash3d.cpp).
-float AimAssist_LookScale();
+// Wraps an angle into [-180, 180). Non-finite input becomes 0.
+inline float NormalizeAngle( float a )
+{
+	if( !std::isfinite( a ) )
+		return 0.0f;
+	a = std::fmod( a, 360.0f );
+	if( a >= 180.0f )
+		a -= 360.0f;
+	else if( a < -180.0f )
+		a += 360.0f;
+	return a;
+}
 
-// Draws ESP boxes/names/distance. Call once per HUD redraw from CHud::Redraw (hud_redraw.cpp).
-void AimAssist_DrawESP();
+inline void AngleToForward( const float angles[3], float out[3] )
+{
+	const float p = angles[0] / kRadToDeg;
+	const float y = angles[1] / kRadToDeg;
+	out[0] = std::cos( p ) * std::cos( y );
+	out[1] = std::cos( p ) * std::sin( y );
+	out[2] = -std::sin( p );
+}
 
-// Tells the assist which weapon is in the player's hand, by classname (for example
-// "weapon_knife"). Call it from the place where the HUD learns the current weapon
-// (the CurWeapon message handler in ammo.cpp). Until it is called, aim_weaponfilter
-// cannot decide and stays inactive.
-void AimAssist_SetWeapon( const char *classname );
+// Angles that look from "from" towards "to". Returns false if they coincide.
+inline bool DirectionToAngles( const float from[3], const float to[3], float out[3] )
+{
+	const float dx = to[0] - from[0];
+	const float dy = to[1] - from[1];
+	const float dz = to[2] - from[2];
+	const float horiz = std::sqrt( dx * dx + dy * dy );
+	if( horiz * horiz + dz * dz < 1e-4f )
+		return false;
+	out[0] = -std::atan2( dz, horiz ) * kRadToDeg;
+	out[1] = std::atan2( dy, dx ) * kRadToDeg;
+	out[2] = 0.0f;
+	return true;
+}
 
-// Hands over the bones of one player model right after the studio renderer computed
-// them. studioHeader is the model's studiohdr_t, boneTransform points at the first
-// float of the renderer's bone transform array (MAXSTUDIOBONES matrices of 3 x 4).
-// Call it from the studio renderer once per drawn player. Until it is called,
-// aim_bone falls back to the hull-height points.
-void AimAssist_CaptureHitboxes( int entIndex, const void *studioHeader, const float *boneTransform );
+// Critically damped spring on one angle: eases in, eases out, no overshoot.
+inline float SpringStep( float error, float &velocity, float smoothTime, float dt )
+{
+	if( !std::isfinite( error ) || !std::isfinite( velocity ) || !( dt > 0.0f ) )
+	{
+		velocity = 0.0f;
+		return 0.0f;
+	}
+	dt = Clamp( dt, 0.0f, 0.1f );
+	const float omega = 2.0f / Clamp( smoothTime, 0.01f, 1.0f );
+	const float x = -error;
+	const float temp = ( velocity + omega * x ) * dt;
+	const float decay = std::exp( -omega * dt );
+	velocity = ( velocity - omega * temp ) * decay;
+	float step = ( x + temp ) * decay - x;
+	// Never cross the target.
+	if( ( error > 0.0f && step > error ) || ( error < 0.0f && step < error ) )
+	{
+		step = error;
+		velocity = 0.0f;
+	}
+	return step;
+}
+
+// Share of the error to act on. 0 inside the free zone, ramps to 1.
+inline float ZoneWeight( float errorDeg, float zoneDeg )
+{
+	if( !( zoneDeg > 0.0f ) )
+		return 1.0f;
+	return Clamp( ( errorDeg - zoneDeg ) / zoneDeg, 0.0f, 1.0f );
+}
+
+// Angular radius in degrees of a sphere of "radius" units at "distance" units.
+inline float AngularRadius( float radius, float distance )
+{
+	return std::atan2( radius, distance > 1.0f ? distance : 1.0f ) * kRadToDeg;
+}
+
+// Kept for compatibility; not used by the current height logic.
+inline float ChestBlend( float punchDeg, float distance, float nearDist, float farDist )
+{
+	const float spray = Clamp( ( punchDeg - 1.5f ) / 4.0f, 0.0f, 1.0f );
+	const float farness = Clamp( ( distance - nearDist ) / ( farDist > nearDist + 1.0f ? farDist - nearDist : 1.0f ), 0.0f, 1.0f );
+	return spray * farness;
+}
+} // namespace AimMath
