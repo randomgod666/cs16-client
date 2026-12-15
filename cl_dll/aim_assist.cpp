@@ -137,8 +137,10 @@ struct State
 	float hesitateUntil;   // time before this engagement can start
 	float overshootLeft;   // remaining overshoot to apply
 	int   overshootAxis;   // 0 pitch, 1 yaw
+	float prevOrigin[3];   // last frame local player origin (movement calc)
+	bool  haveOrigin;
 };
-State s = { {0,0,0}, {0,0}, false, {0,0}, {0,0}, false, 0.0f, 0, 1.0f, false, false, 0.0f, 0, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0 };
+State s = { {0,0,0}, {0,0}, false, {0,0}, {0,0}, false, 0.0f, 0, 1.0f, false, false, 0.0f, 0, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0, {0,0,0}, false };
 
 float Cv( const cvar_t *c, float fallback )
 {
@@ -315,6 +317,8 @@ void Reset()
 	s.hesitateUntil = 0.0f;
 	s.overshootLeft = 0.0f;
 	s.overshootAxis = 0;
+	s.prevOrigin[0] = s.prevOrigin[1] = s.prevOrigin[2] = 0.0f;
+	s.haveOrigin = false;
 }
 
 struct Target
@@ -716,8 +720,13 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		const float maxStep = AimMath::Clamp( speedCap, 1.0f, 2000.0f ) * frametime;
 
 		// Movement penalty: crouching steadies you, walking/running hurts.
-		const float mvx = me->curstate.velocity[0], mvy = me->curstate.velocity[1];
-		const float moveSpeed = std::sqrt( mvx * mvx + mvy * mvy );
+		float moveSpeed = 0.0f;
+		if( s.haveOrigin && frametime > 0.0f )
+		{
+			const float ddx = me->origin[0] - s.prevOrigin[0];
+			const float ddy = me->origin[1] - s.prevOrigin[1];
+			moveSpeed = std::sqrt( ddx * ddx + ddy * ddy ) / frametime;
+		}
 		float moveNorm = AimMath::Clamp( moveSpeed / 250.0f, 0.0f, 1.0f );
 		if( ducked )
 			moveNorm *= 0.2f; // crouched stance: near-zero penalty
@@ -777,6 +786,13 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		visView[0] = AimMath::Clamp( visView[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
 		visView[1] = AimMath::NormalizeAngle( visView[1] );
 	}
+
+	// Track origin for next frame's movement speed.
+	s.prevOrigin[0] = me->origin[0];
+	s.prevOrigin[1] = me->origin[1];
+	s.prevOrigin[2] = me->origin[2];
+	s.haveOrigin = true;
+
 	gEngfuncs.SetViewAngles( visView );
 }
 
