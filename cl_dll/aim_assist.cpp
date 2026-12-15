@@ -633,7 +633,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		userYaw = AimMath::NormalizeAngle( view[1] - s.lastOut[1] );
 	}
 
-	const bool ducked = ( me->curstate.usehull == 1 ) || ( ( me->curstate.flags & FL_DUCKING ) != 0 );
+	const bool ducked = ( me->curstate.usehull == 1 );
 	const bool shooting = ( cmd->buttons & IN_ATTACK ) != 0 || s.triggerOn
 		|| ( Cv( c_sniper, 1.0f ) != 0.0f && WeaponIsSniper() );
 	const float punchDeg = std::sqrt( s.punch[0] * s.punch[0] + s.punch[1] * s.punch[1] );
