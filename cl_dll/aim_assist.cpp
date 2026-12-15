@@ -26,7 +26,7 @@ namespace
 // Standard GoldSrc hulls, used when the entity state carries none. Not measured.
 const float kStandHalf = 36.0f, kDuckHalf = 18.0f;
 // Head radius in units, sizes the free zone and effective aim area.
-const float kHeadRadius = 8.0f;
+const float kHeadRadius = 9.0f;
 
 const int kMaxPoints = 32;
 const int kMaxScanEntities = 1024;
@@ -89,8 +89,9 @@ cvar_t *c_esp, *c_esp_name, *c_esp_dist, *c_esp_team, *c_esp_range;
 cvar_t *c_debug;
 cvar_t *c_react;       // reaction delay before assist engages, seconds
 cvar_t *c_jitter;      // visual-only camera wobble, degrees
-cvar_t *c_curve;       // curved approach strength, 0..1
 cvar_t *c_movepen;     // how much movement hurts accuracy, 0..1
+cvar_t *c_hesitate;    // random pause before engaging, seconds (max)
+cvar_t *c_overshoot;   // tiny overshoot then settle, degrees
 
 // Triggerbot pistol tap: flips every command while the shot is on an enemy.
 int g_triggerPhase = 0;
@@ -131,11 +132,13 @@ struct State
 	float acquireTime;     // when current target was first seen
 	int   lastTargetSeen;  // previous frame's target for delay logic
 	float jitterPhase;     // advances over time for visual jitter
-	float curveSign;       // +1 or -1, current curve direction
 	float curvePhase;      // advances per movement for wobble
 	float moveAtten;       // 0..1, current movement accuracy multiplier
+	float hesitateUntil;   // time before this engagement can start
+	float overshootLeft;   // remaining overshoot to apply
+	int   overshootAxis;   // 0 pitch, 1 yaw
 };
-State s = { {0,0,0}, {0,0}, false, {0,0}, {0,0}, false, 0.0f, 0, 1.0f, false, false, 0.0f, 0, 0.0f, 1.0f, 0.0f, 1.0f };
+State s = { {0,0,0}, {0,0}, false, {0,0}, {0,0}, false, 0.0f, 0, 1.0f, false, false, 0.0f, 0, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0 };
 
 float Cv( const cvar_t *c, float fallback )
 {
@@ -307,9 +310,11 @@ void Reset()
 	s.acquireTime = 0.0f;
 	s.lastTargetSeen = 0;
 	s.jitterPhase = 0.0f;
-	s.curveSign = 1.0f;
 	s.curvePhase = 0.0f;
 	s.moveAtten = 1.0f;
+	s.hesitateUntil = 0.0f;
+	s.overshootLeft = 0.0f;
+	s.overshootAxis = 0;
 }
 
 struct Target
@@ -388,8 +393,8 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 		return false;
 
 	// Adaptive height: far = head/high-neck, close = chin/chest. Strong at range.
-	const float nearDist = Cv( c_near, 400.0f );
-	const float farDist = Cv( c_far, 1200.0f );
+	const float nearDist = Cv( c_near, 350.0f );
+	const float farDist = Cv( c_far, 1100.0f );
 	float nearness = 1.0f - AimMath::Clamp( ( out.distance - nearDist ) /
 		( farDist > nearDist + 1.0f ? farDist - nearDist : 1.0f ), 0.0f, 1.0f );
 	const float spray = AimMath::Clamp( ( punchDeg - 1.5f ) / 4.0f, 0.0f, 1.0f );
@@ -440,11 +445,11 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 	out.errorDeg = std::sqrt( out.error[0] * out.error[0] + yawScaled * yawScaled );
 
 	// Adaptive cone: wide up close, tight at range so far shots stay head-only.
-	const float baseFov = preAim ? Cv( c_pre_fov, 12.0f ) : Cv( c_fov, 10.0f );
+	const float baseFov = preAim ? Cv( c_pre_fov, 13.0f ) : Cv( c_fov, 12.0f );
 	float distScale = 600.0f / ( out.distance + 1.0f );
 	distScale = AimMath::Clamp( distScale, 0.35f, 2.2f );
-	// Far: bias tighter (headshot discipline). Close: allow body lock.
-	const float adaptive = ( out.distance > 900.0f ) ? 0.75f : 1.0f;
+	// Far: slight tighten (headshot discipline). Close: full.
+	const float adaptive = ( out.distance > 900.0f ) ? 0.85f : 1.0f;
 	const float cone = baseFov * distScale * adaptive;
 	if( out.errorDeg > cone )
 		return false;
@@ -550,23 +555,23 @@ void ApplyTriggerbot( usercmd_s *cmd )
 void AimAssist_Init()
 {
 	c_mode = CVAR_CREATE( "aim_mode", "0", FCVAR_ARCHIVE );
-	c_fov = CVAR_CREATE( "aim_fov", "10", FCVAR_ARCHIVE );
+	c_fov = CVAR_CREATE( "aim_fov", "12", FCVAR_ARCHIVE );
 	c_range = CVAR_CREATE( "aim_range", "0", FCVAR_ARCHIVE );
-	c_time = CVAR_CREATE( "aim_time", "0.10", FCVAR_ARCHIVE );
-	c_maxspeed = CVAR_CREATE( "aim_maxspeed", "120", FCVAR_ARCHIVE );
+	c_time = CVAR_CREATE( "aim_time", "0.07", FCVAR_ARCHIVE );
+	c_maxspeed = CVAR_CREATE( "aim_maxspeed", "200", FCVAR_ARCHIVE );
 	c_height = CVAR_CREATE( "aim_height", "0.92", FCVAR_ARCHIVE );
 	c_chest = CVAR_CREATE( "aim_chest", "0.68", FCVAR_ARCHIVE );
-	c_zone = CVAR_CREATE( "aim_zone", "1.0", FCVAR_ARCHIVE );
+	c_zone = CVAR_CREATE( "aim_zone", "0.45", FCVAR_ARCHIVE );
 	c_rcs = CVAR_CREATE( "aim_recoil", "1.0", FCVAR_ARCHIVE );
 	c_userspeed = CVAR_CREATE( "aim_user_speed", "90", FCVAR_ARCHIVE );
-	c_near = CVAR_CREATE( "aim_dist_near", "400", FCVAR_ARCHIVE );
-	c_far = CVAR_CREATE( "aim_dist_far", "1200", FCVAR_ARCHIVE );
+	c_near = CVAR_CREATE( "aim_dist_near", "350", FCVAR_ARCHIVE );
+	c_far = CVAR_CREATE( "aim_dist_far", "1100", FCVAR_ARCHIVE );
 	c_pre = CVAR_CREATE( "aim_preaim", "1", FCVAR_ARCHIVE );
-	c_pre_range = CVAR_CREATE( "aim_preaim_range", "800", FCVAR_ARCHIVE );
-	c_pre_fov = CVAR_CREATE( "aim_preaim_fov", "12", FCVAR_ARCHIVE );
-	c_pre_time = CVAR_CREATE( "aim_preaim_time", "0.35", FCVAR_ARCHIVE );
-	c_pre_speed = CVAR_CREATE( "aim_preaim_speed", "12", FCVAR_ARCHIVE );
-	c_pre_zone = CVAR_CREATE( "aim_preaim_zone", "0.4", FCVAR_ARCHIVE );
+	c_pre_range = CVAR_CREATE( "aim_preaim_range", "950", FCVAR_ARCHIVE );
+	c_pre_fov = CVAR_CREATE( "aim_preaim_fov", "13", FCVAR_ARCHIVE );
+	c_pre_time = CVAR_CREATE( "aim_preaim_time", "0.20", FCVAR_ARCHIVE );
+	c_pre_speed = CVAR_CREATE( "aim_preaim_speed", "26", FCVAR_ARCHIVE );
+	c_pre_zone = CVAR_CREATE( "aim_preaim_zone", "0.55", FCVAR_ARCHIVE );
 	c_teamcheck = CVAR_CREATE( "aim_teamcheck", "1", FCVAR_ARCHIVE );
 	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
 	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
@@ -584,10 +589,11 @@ void AimAssist_Init()
 	c_esp_team = CVAR_CREATE( "esp_team", "0", FCVAR_ARCHIVE );
 	c_esp_range = CVAR_CREATE( "esp_range", "0", FCVAR_ARCHIVE );
 	c_debug = CVAR_CREATE( "aim_debug", "0", FCVAR_ARCHIVE );
-	c_react = CVAR_CREATE( "aim_react", "0.08", FCVAR_ARCHIVE );
-	c_jitter = CVAR_CREATE( "aim_jitter", "0.12", FCVAR_ARCHIVE );
-	c_curve = CVAR_CREATE( "aim_curve", "0.35", FCVAR_ARCHIVE );
-	c_movepen = CVAR_CREATE( "aim_movepen", "0.35", FCVAR_ARCHIVE );
+	c_react = CVAR_CREATE( "aim_react", "0.075", FCVAR_ARCHIVE );
+	c_jitter = CVAR_CREATE( "aim_jitter", "0.10", FCVAR_ARCHIVE );
+	c_movepen = CVAR_CREATE( "aim_movepen", "0.15", FCVAR_ARCHIVE );
+	c_hesitate = CVAR_CREATE( "aim_hesitate", "0.06", FCVAR_ARCHIVE );
+	c_overshoot = CVAR_CREATE( "aim_overshoot", "0.8", FCVAR_ARCHIVE );
 }
 
 void AimAssist_SetPunch( const float *punchangle )
@@ -627,6 +633,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		userYaw = AimMath::NormalizeAngle( view[1] - s.lastOut[1] );
 	}
 
+	const bool ducked = ( me->curstate.usehull == 1 ) || ( ( me->curstate.flags & FL_DUCKING ) != 0 );
 	const bool shooting = ( cmd->buttons & IN_ATTACK ) != 0 || s.triggerOn
 		|| ( Cv( c_sniper, 1.0f ) != 0.0f && WeaponIsSniper() );
 	const float punchDeg = std::sqrt( s.punch[0] * s.punch[0] + s.punch[1] * s.punch[1] );
@@ -639,7 +646,9 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		s.rcsLatched = true;
 	else if( !shooting && punchDeg < 0.05f )
 		s.rcsLatched = false;
-	const float rcs = s.rcsLatched ? AimMath::Clamp( Cv( c_rcs, 1.0f ), 0.0f, 1.0f ) : 0.0f;
+	float rcs = s.rcsLatched ? AimMath::Clamp( Cv( c_rcs, 1.0f ), 0.0f, 1.0f ) : 0.0f;
+	if( ducked )
+		rcs = AimMath::Clamp( rcs * 1.3f, 0.0f, 1.0f ); // crouch: steadier spray
 	for( int i = 0; i < 2; i++ )
 	{
 		const float want = s.punch[i] * rcs;
@@ -661,21 +670,34 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 	s.target = found ? target.index : 0;
 	s.wasPreAim = preAim;
 
-	// Reaction delay: don't pull until target has been seen long enough.
+	// Reaction delay + random hesitate so timing is never identical.
 	const float nowT = gEngfuncs.GetClientTime();
 	if( found && target.index != s.lastTargetSeen )
 	{
 		s.acquireTime = nowT;
 		s.lastTargetSeen = target.index;
-		s.curveSign = ( s.curveSign >= 0.0f ) ? -1.0f : 1.0f;
+		// random extra 0..aim_hesitate seconds
+		const float hmax = AimMath::Clamp( Cv( c_hesitate, 0.06f ), 0.0f, 0.5f );
+		const float r = std::fmod( std::fabs( std::sin( nowT * 127.31f + target.index * 3.7f ) ) * 91.7f, 1.0f );
+		s.hesitateUntil = nowT + hmax * r;
+		// schedule a small overshoot on a random axis
+		const float ov = AimMath::Clamp( Cv( c_overshoot, 0.8f ), 0.0f, 3.0f );
+		s.overshootLeft = ov;
+		s.overshootAxis = ( ( (int)( nowT * 100.0f ) ^ target.index ) & 1 );
 	}
 	else if( !found )
 	{
 		s.lastTargetSeen = 0;
+		s.hesitateUntil = 0.0f;
 	}
 	bool reactReady = true;
-	if( found && Cv( c_react, 0.0f ) > 0.0f )
-		reactReady = ( nowT - s.acquireTime ) >= Cv( c_react, 0.0f );
+	if( found )
+	{
+		if( Cv( c_react, 0.0f ) > 0.0f )
+			reactReady = ( nowT - s.acquireTime ) >= Cv( c_react, 0.0f );
+		if( reactReady && nowT < s.hesitateUntil )
+			reactReady = false;
+	}
 
 	// Swiping away from the target releases the assist; it eases back after.
 	const float userSpeed = std::sqrt( userPitch * userPitch + userYaw * userYaw ) / frametime;
@@ -686,18 +708,20 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 
 	if( found && reactReady )
 	{
-		const float zoneSize = preAim ? Cv( c_pre_zone, 0.4f ) : Cv( c_zone, 1.0f );
+		const float zoneSize = preAim ? Cv( c_pre_zone, 0.55f ) : Cv( c_zone, 0.45f );
 		const float zone = AimMath::AngularRadius( kHeadRadius, target.distance ) * AimMath::Clamp( zoneSize, 0.0f, 5.0f );
-		const float smoothTime = preAim ? Cv( c_pre_time, 0.35f ) : Cv( c_time, 0.10f );
-		const float speedCap = preAim ? Cv( c_pre_speed, 12.0f ) : Cv( c_maxspeed, 120.0f );
+		const float smoothTime = preAim ? Cv( c_pre_time, 0.20f ) : Cv( c_time, 0.07f );
+		const float speedCap = preAim ? Cv( c_pre_speed, 26.0f ) : Cv( c_maxspeed, 200.0f );
 		const float weight = AimMath::ZoneWeight( target.errorDeg, zone ) * ( 1.0f - s.release );
 		const float maxStep = AimMath::Clamp( speedCap, 1.0f, 2000.0f ) * frametime;
 
-		// Movement penalty: moving hurts accuracy, but doesn't kill it.
+		// Movement penalty: crouching steadies you, walking/running hurts.
 		const float mvx = me->curstate.velocity[0], mvy = me->curstate.velocity[1];
 		const float moveSpeed = std::sqrt( mvx * mvx + mvy * mvy );
-		const float moveNorm = AimMath::Clamp( moveSpeed / 250.0f, 0.0f, 1.0f );
-		const float pen = AimMath::Clamp( Cv( c_movepen, 0.35f ), 0.0f, 1.0f );
+		float moveNorm = AimMath::Clamp( moveSpeed / 250.0f, 0.0f, 1.0f );
+		if( ducked )
+			moveNorm *= 0.2f; // crouched stance: near-zero penalty
+		const float pen = AimMath::Clamp( Cv( c_movepen, 0.15f ), 0.0f, 1.0f );
 		s.moveAtten = 1.0f - moveNorm * pen;
 		// Inaccuracy from movement: blur the aim point slightly
 		if( moveNorm > 0.05f )
@@ -709,23 +733,22 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 			view[1] += blurYaw * 0.15f;
 		}
 
-		// Curve: approach on a slight arc so it doesn't look like a straight snap.
-		const float curveAmt = AimMath::Clamp( Cv( c_curve, 0.35f ), 0.0f, 1.0f );
-		const float errMag = std::sqrt( target.error[0] * target.error[0] + target.error[1] * target.error[1] ) + 0.001f;
-		const float perpYaw = -target.error[0] / errMag * s.curveSign;
-		const float perpPitch = target.error[1] / errMag * s.curveSign;
-		// Curve peaks mid-approach, fades at target
-		const float curvePeak = std::sin( AimMath::Clamp( 1.0f - target.errorDeg / ( zone * 4.0f + 1.0f ), 0.0f, 1.0f ) * 3.14159f );
-		const float curveOffset = curvePeak * curveAmt * errMag * 0.22f;
+		// Overshoot: tiny kick past the target on first frames, then settle.
+		if( s.overshootLeft > 0.001f )
+		{
+			const float ovStep = AimMath::Clamp( s.overshootLeft * frametime * 14.0f, 0.0f, s.overshootLeft );
+			s.overshootLeft -= ovStep;
+			const float sign = std::sin( nowT * 53.13f + target.index * 1.9f ) >= 0.0f ? 1.0f : -1.0f;
+			if( s.overshootAxis == 0 )
+				view[0] += ovStep * sign;
+			else
+				view[1] += ovStep * sign;
+		}
 
 		for( int i = 0; i < 2; i++ )
 		{
 			s.velocity[i] *= 1.0f - s.release; // no coasting against a swipe
 			float err = target.error[i] * weight * s.moveAtten;
-			if( i == 0 )
-				err += perpPitch * curveOffset;
-			else
-				err += perpYaw * curveOffset;
 			float step = AimMath::SpringStep( err, s.velocity[i], smoothTime, frametime );
 			view[i] += AimMath::Clamp( step, -maxStep, maxStep );
 		}
