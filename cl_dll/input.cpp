@@ -32,6 +32,23 @@
 extern int g_weaponselect;
 extern cl_enginefunc_t gEngfuncs;
 cvar_t *cl_zerostop;
+// Zero-stop: counter-strafe inputs (view frame, usercmd units) that cancel the
+// horizontal velocity. Returns false when there is nothing to cancel.
+static bool ZeroStopMove( const float vel[3], float yawDeg, float *fwd, float *side )
+{
+	const float speed = sqrt( vel[0] * vel[0] + vel[1] * vel[1] );
+	if ( !( speed > 1.0f ) )
+		return false;
+	const float yaw = yawDeg * ( 3.14159265f / 180.0f );
+	const float cy = cos( yaw );
+	const float sy = sin( yaw );
+	const float vf = vel[0] * cy + vel[1] * sy;
+	const float vr = vel[0] * sy - vel[1] * cy;
+	const float k = 400.0f;
+	*fwd  = -( vf / speed ) * k;
+	*side = -( vr / speed ) * k;
+	return true;
+}
 
 // Defined in pm_math.c
 float anglemod( float a );
@@ -760,60 +777,52 @@ void DLLEXPORT CL_CreateMove ( float frametime, struct usercmd_s *cmd, int activ
 			cmd->buttons |= IN_BACK;
 		}
 	}
-	// Zero-stop: stick released, inject counter-strafe so velocity hits zero now.
-if ( cl_zerostop && cl_zerostop->value != 0.0f && !( cmd->buttons & IN_ATTACK ) )
-{
-	static bool  zsActive = false;
-	static float zsDirX = 0.0f, zsDirY = 0.0f;
-	static float zsFwd = 0.0f, zsSide = 0.0f;
-
-	cl_entity_t *zsMe = gEngfuncs.GetLocalPlayer();
-	const bool zsNeutral = ( cmd->forwardmove == 0.0f && cmd->sidemove == 0.0f );
-
-	if ( !zsMe || !zsNeutral )
+		// Zero-stop: stick released, inject counter-strafe so velocity hits zero now.
 	{
-		zsActive = false;
-	}
-	else
-	{
-		const float vx = zsMe->curstate.velocity[0];
-		const float vy = zsMe->curstate.velocity[1];
-		const float speed2d = sqrt( vx * vx + vy * vy );
+		static bool  zsActive = false;
+		static float zsDirX = 0.0f, zsDirY = 0.0f;
 
-		if ( !zsActive && speed2d > 15.0f )
+		cl_entity_t *zsMe = gEngfuncs.GetLocalPlayer();
+		const bool zsAllowed = cl_zerostop && cl_zerostop->value != 0.0f
+			&& active && zsMe && !CL_IsDead() && !g_iUser1
+			&& zsMe->curstate.movetype == MOVETYPE_WALK
+			&& zsMe->curstate.onground != -1
+			&& cmd->forwardmove == 0.0f && cmd->sidemove == 0.0f;
+
+		if ( !zsAllowed )
 		{
-			const float yaw = viewangles[1] * ( 3.14159265f / 180.0f );
-			const float cy = cos( yaw );
-			const float sy = sin( yaw );
-			const float vf = vx * cy + vy * sy;
-			const float vr = vx * sy - vy * cy;
-			const float mag = sqrt( vf * vf + vr * vr );
-			if ( mag > 1.0f )
+			zsActive = false;
+		}
+		else
+		{
+			const float *zsVel = zsMe->curstate.velocity;
+			const float speed2d = sqrt( zsVel[0] * zsVel[0] + zsVel[1] * zsVel[1] );
+
+			if ( !zsActive && speed2d > 15.0f )
 			{
-				const float k = 400.0f;
-				zsDirX = vx / mag;
-				zsDirY = vy / mag;
-				zsFwd  = -( vf / mag ) * k;
-				zsSide = -( vr / mag ) * k;
+				zsDirX = zsVel[0] / speed2d;
+				zsDirY = zsVel[1] / speed2d;
 				zsActive = true;
 			}
-		}
 
-		if ( zsActive )
-		{
-			const float proj = vx * zsDirX + vy * zsDirY;
-			if ( proj <= 10.0f )
+			if ( zsActive )
 			{
-				zsActive = false;
-			}
-			else
-			{
-				cmd->forwardmove = zsFwd;
-				cmd->sidemove    = zsSide;
+				float zsAngles[3];
+				float zsFwd, zsSide;
+				gEngfuncs.GetViewAngles( zsAngles );
+				const float proj = zsVel[0] * zsDirX + zsVel[1] * zsDirY;
+				if ( proj <= 10.0f || !ZeroStopMove( zsVel, zsAngles[1], &zsFwd, &zsSide ) )
+				{
+					zsActive = false;
+				}
+				else
+				{
+					cmd->forwardmove = zsFwd;
+					cmd->sidemove    = zsSide;
+				}
 			}
 		}
 	}
-}
 
 	gEngfuncs.GetViewAngles( (float *)viewangles );
 	// Set current view angles.
