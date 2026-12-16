@@ -30,6 +30,7 @@
 
 extern int g_weaponselect;
 extern cl_enginefunc_t gEngfuncs;
+cvar_t *cl_zerostop;
 
 // Defined in pm_math.c
 float anglemod( float a );
