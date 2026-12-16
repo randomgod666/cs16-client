@@ -926,6 +926,8 @@ InitInput
 */
 void InitInput (void)
 {
+
+cl_zerostop = gEngfuncs.pfnRegisterVariable( "cl_zerostop", "0", FCVAR_ARCHIVE );	
 	gEngfuncs.pfnAddCommand ("+moveup",IN_UpDown);
 	gEngfuncs.pfnAddCommand ("-moveup",IN_UpUp);
 	gEngfuncs.pfnAddCommand ("+movedown",IN_DownDown);
