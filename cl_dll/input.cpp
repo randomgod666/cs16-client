@@ -23,6 +23,7 @@
 #include "view.h"
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 
 #include "vgui_parser.h"
 #include "com_weapons.h"
@@ -759,6 +760,60 @@ void DLLEXPORT CL_CreateMove ( float frametime, struct usercmd_s *cmd, int activ
 			cmd->buttons |= IN_BACK;
 		}
 	}
+	// Zero-stop: stick released, inject counter-strafe so velocity hits zero now.
+if ( cl_zerostop && cl_zerostop->value != 0.0f && !( cmd->buttons & IN_ATTACK ) )
+{
+	static bool  zsActive = false;
+	static float zsDirX = 0.0f, zsDirY = 0.0f;
+	static float zsFwd = 0.0f, zsSide = 0.0f;
+
+	cl_entity_t *zsMe = gEngfuncs.GetLocalPlayer();
+	const bool zsNeutral = ( cmd->forwardmove == 0.0f && cmd->sidemove == 0.0f );
+
+	if ( !zsMe || !zsNeutral )
+	{
+		zsActive = false;
+	}
+	else
+	{
+		const float vx = zsMe->curstate.velocity[0];
+		const float vy = zsMe->curstate.velocity[1];
+		const float speed2d = sqrt( vx * vx + vy * vy );
+
+		if ( !zsActive && speed2d > 15.0f )
+		{
+			const float yaw = viewangles[1] * ( 3.14159265f / 180.0f );
+			const float cy = cos( yaw );
+			const float sy = sin( yaw );
+			const float vf = vx * cy + vy * sy;
+			const float vr = vx * sy - vy * cy;
+			const float mag = sqrt( vf * vf + vr * vr );
+			if ( mag > 1.0f )
+			{
+				const float k = 400.0f;
+				zsDirX = vx / mag;
+				zsDirY = vy / mag;
+				zsFwd  = -( vf / mag ) * k;
+				zsSide = -( vr / mag ) * k;
+				zsActive = true;
+			}
+		}
+
+		if ( zsActive )
+		{
+			const float proj = vx * zsDirX + vy * zsDirY;
+			if ( proj <= 10.0f )
+			{
+				zsActive = false;
+			}
+			else
+			{
+				cmd->forwardmove = zsFwd;
+				cmd->sidemove    = zsSide;
+			}
+		}
+	}
+}
 
 	gEngfuncs.GetViewAngles( (float *)viewangles );
 	// Set current view angles.
