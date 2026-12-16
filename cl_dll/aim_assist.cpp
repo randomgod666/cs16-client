@@ -613,17 +613,16 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 		taken *= 0.3f;
 	s.release = taken > s.release ? taken : AimMath::Clamp( s.release - frametime * 4.0f, taken, 1.0f );
 
-	// Friction: reduce the player's own movement when the crosshair is near a
-	// target. Ramps from full strength at the target to zero at the aim cone
-	// edge, applied directly to the view so it works regardless of input wiring.
+		// Friction: reduce the player's own movement when the crosshair is near a
+	// target. Ramps from aim_friction_min of the movement kept on the target to
+	// all of it kept at the aim cone edge, applied directly to the view so it
+	// works regardless of input wiring.
 	if( found && Cv( c_friction, 0.0f ) != 0.0f )
 	{
 		const float baseCone = Cv( c_fov, 10.0f ) * AimMath::Clamp( 600.0f / ( target.distance + 1.0f ), 0.5f, 2.0f );
-		const float ramp = AimMath::Clamp( 1.0f - target.errorDeg / baseCone, 0.0f, 1.0f );
-		const float minScale = AimMath::Clamp( Cv( c_friction_min, 0.6f ), 0.1f, 1.0f );
-		const float amount = 1.0f - ( 1.0f - minScale ) * ramp;
-		view[0] -= userPitch * amount;
-		view[1] -= userYaw * amount;
+		const float keep = AimMath::FrictionKeep( target.errorDeg, baseCone, Cv( c_friction_min, 0.6f ) );
+		view[0] -= userPitch * ( 1.0f - keep );
+		view[1] -= userYaw * ( 1.0f - keep );
 	}
 
 	if( found )
@@ -780,7 +779,7 @@ void AimAssist_DrawESP()
 	{
 		cl_entity_t *ent = gEngfuncs.GetEntityByIndex( i );
 		if( !ent )
-			break;
+			continue;
 		if( ent == me || ent->index == me->index || !ent->player )
 			continue;
 		if( ent->curstate.messagenum < me->curstate.messagenum )
