@@ -85,7 +85,6 @@ cvar_t *c_debug;
 
 int g_triggerPhase = 0;
 float g_lastShotReport = 0.0f;
-float g_lastShotReport = 0.0f;
 char g_weaponName[48] = "";
 
 struct HitboxSnapshot
