@@ -785,8 +785,6 @@ void DLLEXPORT CL_CreateMove ( float frametime, struct usercmd_s *cmd, int activ
 		cl_entity_t *zsMe = gEngfuncs.GetLocalPlayer();
 		const bool zsAllowed = cl_zerostop && cl_zerostop->value != 0.0f
 			&& active && zsMe && !CL_IsDead() && !g_iUser1
-			&& zsMe->curstate.movetype == MOVETYPE_WALK
-			&& zsMe->curstate.onground != -1
 			&& cmd->forwardmove == 0.0f && cmd->sidemove == 0.0f;
 
 		if ( !zsAllowed )
