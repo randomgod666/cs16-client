@@ -78,11 +78,14 @@ cvar_t *c_weaponfilter;
 cvar_t *c_sniper;
 cvar_t *c_lock;
 cvar_t *c_lock_margin;
+cvar_t *c_head_drop;
 cvar_t *c_triggerbot;
 cvar_t *c_esp, *c_esp_name, *c_esp_dist, *c_esp_team, *c_esp_range;
 cvar_t *c_debug;
 
 int g_triggerPhase = 0;
+float g_lastShotReport = 0.0f;
+float g_lastShotReport = 0.0f;
 char g_weaponName[48] = "";
 
 struct HitboxSnapshot
@@ -290,6 +293,7 @@ struct Target
 	float error[2];
 	float errorDeg;
 	float distance;
+	bool  usedBone;
 };
 
 bool GetEyePosition( cl_entity_t *me, float out[3] )
@@ -362,8 +366,9 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 		Cv( c_near, 500.0f ), Cv( c_far, 1500.0f ) );
 	const float head = AimMath::Clamp( Cv( c_height, 0.85f ), 0.0f, 1.0f );
 	const float chest = AimMath::Clamp( Cv( c_chest, 0.70f ), 0.0f, 1.0f );
-	const float height = head + ( chest - head ) * chestBlend;
-
+	const float drop = AimMath::HeadDrop( Cv( c_head_drop, 1.5f ), chestBlend );
+	const float height = AimMath::Clamp( head + ( chest - head ) * chestBlend - drop / ( zMax - zMin ), 0.0f, 1.0f );
+	
 	float bone[3], chestBone[3];
 	const float now = gEngfuncs.GetClientTime();
 	const bool haveBone = Cv( c_usebones, 1.0f ) != 0.0f && GetHitboxPoint( ent->index, 0, now, bone );
@@ -372,6 +377,8 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 		for( int i = 0; i < 3; i++ )
 			bone[i] += ( chestBone[i] - bone[i] ) * chestBlend;
 	}
+		if( haveBone )
+		bone[2] -= drop;
 
 	float pts[kMaxPoints][3];
 	const bool needVisible = Cv( c_visible, 1.0f ) != 0.0f;
@@ -397,6 +404,7 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 	if( !AimMath::DirectionToAngles( eye, point, angles ) )
 		return false;
 	out.index = ent->index;
+	out.usedBone = haveBone;
 	out.error[0] = AimMath::NormalizeAngle( angles[0] - gunAngles[0] );
 	out.error[1] = AimMath::NormalizeAngle( angles[1] - gunAngles[1] );
 	const float yawScaled = out.error[1] * std::cos( gunAngles[0] / AimMath::kRadToDeg );
@@ -531,6 +539,7 @@ void AimAssist_Init()
 	c_sniper = CVAR_CREATE( "aim_sniper", "1", FCVAR_ARCHIVE );
 	c_lock = CVAR_CREATE( "aim_lock", "1", FCVAR_ARCHIVE );
 	c_lock_margin = CVAR_CREATE( "aim_lock_margin", "3", FCVAR_ARCHIVE );
+	c_head_drop = CVAR_CREATE( "aim_head_drop", "1.5", FCVAR_ARCHIVE );
 	c_triggerbot = CVAR_CREATE( "aim_triggerbot", "0", FCVAR_ARCHIVE );
 	c_esp = CVAR_CREATE( "esp", "0", FCVAR_ARCHIVE );
 	c_esp_name = CVAR_CREATE( "esp_name", "1", FCVAR_ARCHIVE );
@@ -644,6 +653,24 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 
 	view[0] = AimMath::Clamp( view[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
 	view[1] = AimMath::NormalizeAngle( view[1] );
+
+		// aim_debug 2: while firing, report how far the gun points from the aim point.
+	// Pitch + means the gun is ABOVE the aim point, so the shot goes over.
+	if( found && Cv( c_debug, 0.0f ) >= 2.0f && ( cmd->buttons & IN_ATTACK ) )
+	{
+		const float shotTime = gEngfuncs.GetClientTime();
+		if( shotTime - g_lastShotReport >= 0.1f )
+		{
+			g_lastShotReport = shotTime;
+			const float pitchLeft = target.error[0] - ( view[0] - ( gun[0] - s.punch[0] ) );
+			const float yawLeft = AimMath::NormalizeAngle( target.error[1] - AimMath::NormalizeAngle( view[1] - ( gun[1] - s.punch[1] ) ) );
+			char text[160];
+			snprintf( text, sizeof( text ), "aim shot: pitch %+.2f deg (%+.1f u) yaw %+.2f deg (%+.1f u) dist %d punch %+.2f head=%s\n",
+				pitchLeft, AimMath::ArcToUnits( pitchLeft, target.distance ), yawLeft, AimMath::ArcToUnits( yawLeft, target.distance ),
+				(int)target.distance, s.punch[0], target.usedBone ? "bone" : "hull" );
+			gEngfuncs.pfnConsolePrint( text );
+		}
+	}
 	s.lastOut[0] = view[0];
 	s.lastOut[1] = view[1];
 	s.haveLast = true;
