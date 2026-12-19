@@ -107,25 +107,4 @@ inline float ChestBlend( float punchDeg, float distance, float nearDist, float f
 	const float farness = Clamp( ( distance - nearDist ) / ( farDist > nearDist + 1.0f ? farDist - nearDist : 1.0f ), 0.0f, 1.0f );
 	return spray * farness;
 }
-// Share of the player's own mouse movement that is kept while the crosshair is
-// near a target: 1 at and beyond the cone edge, minKeep right on the target.
-inline float FrictionKeep( float errorDeg, float coneDeg, float minKeep )
-{
-	if( !( coneDeg > 0.0f ) || !std::isfinite( errorDeg ) )
-		return 1.0f;
-	const float ramp = Clamp( 1.0f - errorDeg / coneDeg, 0.0f, 1.0f );
-	return 1.0f - ( 1.0f - Clamp( minKeep, 0.1f, 1.0f ) ) * ramp;
-}
-// Units to lower the head aim point so a small upward miss (recoil left over,
-// network delay) still lands inside the head. Full at the head, none at the chest.
-inline float HeadDrop( float dropUnits, float chestBlend )
-{
-	return Clamp( dropUnits, 0.0f, 5.0f ) * ( 1.0f - Clamp( chestBlend, 0.0f, 1.0f ) );
-}
-
-// Length in game units of an angle of "deg" degrees seen from "distance" units away.
-inline float ArcToUnits( float deg, float distance )
-{
-	return std::tan( deg / kRadToDeg ) * distance;
-}
 } // namespace AimMath
