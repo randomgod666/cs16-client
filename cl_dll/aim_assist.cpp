@@ -1,6 +1,5 @@
-// Aim assist for cs16-client. Runs on any server, any mode. ESP and triggerbot
-// included. Upgraded: hit-chance scoring, velocity prediction, scale-1.0 RCS,
-// dynamic FOV, trigger delay/HC gate, sticky lock.
+// Offline practice aim assist for cs16-client. Players only. Everything here,
+// ESP and triggerbot included, works online and in all modes.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -79,31 +78,12 @@ cvar_t *c_weaponfilter;
 cvar_t *c_sniper;
 cvar_t *c_lock;
 cvar_t *c_lock_margin;
-cvar_t *c_head_drop;
 cvar_t *c_triggerbot;
 cvar_t *c_esp, *c_esp_name, *c_esp_dist, *c_esp_team, *c_esp_range;
 cvar_t *c_debug;
-cvar_t *c_pred;
-cvar_t *c_trig_delay;
-cvar_t *c_trig_hc;
-cvar_t *c_fov_sniper;
-cvar_t *c_fov_pistol;
-cvar_t *c_fov_rifle;
-cvar_t *c_rcs_extra;
 
 int g_triggerPhase = 0;
-float g_lastShotReport = 0.0f;
 char g_weaponName[48] = "";
-
-struct HitboxSnapshot
-{
-	float time;
-	bool valid[3];
-	float pos[3][3];
-};
-HitboxSnapshot g_hitboxes[MAX_PLAYERS + 1];
-bool g_everCaptured = false;
-bool g_warnedHitgroup = false;
 
 void WarnOnce( bool &flag, const char *msg )
 {
@@ -126,12 +106,8 @@ struct State
 	float lookScale;
 	bool  wasPreAim;
 	bool  triggerOn;
-	int   shotsFired;
-	float lastAttackTime;
-	float lastHitchance;
-	float triggerStart;
 };
-State s = { {0,0,0}, {0,0}, false, {0,0}, {0,0}, false, 0.0f, 0, 1.0f, false, false, 0, 0.0f, 0.0f, 0.0f };
+State s = { {0,0,0}, {0,0}, false, {0,0}, {0,0}, false, 0.0f, 0, 1.0f, false, false };
 
 float Cv( const cvar_t *c, float fallback )
 {
@@ -197,63 +173,31 @@ bool GetHitboxPoint( int entIndex, int slot, float now, float out[3] )
 {
 	if( entIndex < 1 || entIndex > MAX_PLAYERS || slot < 0 || slot > 2 )
 		return false;
-	const HitboxSnapshot &hs = g_hitboxes[entIndex];
-	if( !hs.valid[slot] )
+	const HitboxSnapshot &s = g_hitboxes[entIndex];
+	if( !s.valid[slot] )
 		return false;
-	const float age = now - hs.time;
+	const float age = now - s.time;
 	if( !std::isfinite( age ) || age < 0.0f || age > kHitboxMaxAge )
 		return false;
-	if( !AimMath::IsFinite3( hs.pos[slot] ) )
+	if( !AimMath::IsFinite3( s.pos[slot] ) )
 		return false;
-	out[0] = hs.pos[slot][0];
-	out[1] = hs.pos[slot][1];
-	out[2] = hs.pos[slot][2];
+	out[0] = s.pos[slot][0];
+	out[1] = s.pos[slot][1];
+	out[2] = s.pos[slot][2];
 	return true;
 }
 
-void PredictOrigin( const cl_entity_t *ent, float dt, float out[3] )
+struct HitboxSnapshot
 {
-	out[0] = ent->origin[0] + ent->curstate.velocity[0] * dt;
-	out[1] = ent->origin[1] + ent->curstate.velocity[1] * dt;
-	out[2] = ent->origin[2] + ent->curstate.velocity[2] * dt;
-}
+	float time;
+	bool valid[3];
+	float pos[3][3];
+};
+HitboxSnapshot g_hitboxes[MAX_PLAYERS + 1];
+bool g_everCaptured = false;
+bool g_warnedHitgroup = false;
 
-float EstimateHitchance( float errorDeg, float distance, float cone )
-{
-	const float angHead = AimMath::AngularRadius( kHeadRadius, distance );
-	const float angChest = AimMath::AngularRadius( 12.0f, distance );
-	if( errorDeg <= angHead * 0.55f )
-		return 0.94f;
-	if( errorDeg <= angHead )
-		return 0.78f;
-	if( errorDeg <= angChest )
-		return 0.58f;
-	if( errorDeg <= cone * 0.85f )
-		return 0.38f;
-	if( errorDeg <= cone )
-		return 0.22f;
-	return 0.05f;
-}
-
-float DamageWeight( float hitchance, float distance, bool isHeadPrefer )
-{
-	float base = isHeadPrefer ? 3.4f : 1.05f;
-	float falloff = AimMath::Clamp( 1.0f - ( distance - 350.0f ) / 1900.0f, 0.32f, 1.0f );
-	return hitchance * base * falloff;
-}
-
-float ExtraRCSPitch( int shots, bool isRifle )
-{
-	if( !isRifle || shots < 2 )
-		return 0.0f;
-	static const float kCurve[] = { 0.0f, 0.35f, 0.80f, 1.35f, 1.90f, 2.35f, 2.70f, 2.95f };
-	const int idx = shots - 1;
-	if( idx >= 8 )
-		return 3.15f + ( shots - 8 ) * 0.12f;
-	return kCurve[idx];
-}
-
-int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, const float *bonePoint, float pts[][3], int maxPts, const float predOrigin[3] )
+int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, const float *bonePoint, float pts[][3], int maxPts )
 {
 	static const float kHeights[] = { 0.88f, 0.78f, 0.68f, 0.55f, 0.42f, 0.28f, 0.12f };
 	const int nh = (int)( sizeof( kHeights ) / sizeof( kHeights[0] ) );
@@ -298,17 +242,16 @@ int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight
 		}
 	}
 
-	const float *base = predOrigin ? predOrigin : ent->origin;
 	for( int k = 0; k < n && count < maxPts; k++ )
 	{
-		pts[count][0] = base[0];
-		pts[count][1] = base[1];
-		pts[count][2] = base[2] + zMin + ( zMax - zMin ) * order[k];
+		pts[count][0] = ent->origin[0];
+		pts[count][1] = ent->origin[1];
+		pts[count][2] = ent->origin[2] + zMin + ( zMax - zMin ) * order[k];
 		count++;
 	}
 	if( multi )
 	{
-		float dx = base[0] - eye[0], dy = base[1] - eye[1];
+		float dx = ent->origin[0] - eye[0], dy = ent->origin[1] - eye[1];
 		const float len = std::sqrt( dx * dx + dy * dy );
 		if( len > 1.0f )
 		{
@@ -317,9 +260,9 @@ int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight
 			{
 				for( int k = 0; k < n && count < maxPts; k++ )
 				{
-					pts[count][0] = base[0] + sx * side;
-					pts[count][1] = base[1] + sy * side;
-					pts[count][2] = base[2] + zMin + ( zMax - zMin ) * order[k];
+					pts[count][0] = ent->origin[0] + sx * side;
+					pts[count][1] = ent->origin[1] + sy * side;
+					pts[count][2] = ent->origin[2] + zMin + ( zMax - zMin ) * order[k];
 					count++;
 				}
 			}
@@ -339,9 +282,6 @@ void Reset()
 	s.release = 0.0f;
 	s.target = 0;
 	s.lookScale = 1.0f;
-	s.shotsFired = 0;
-	s.lastHitchance = 0.0f;
-	s.triggerStart = 0.0f;
 }
 
 struct Target
@@ -350,9 +290,135 @@ struct Target
 	float error[2];
 	float errorDeg;
 	float distance;
-	bool  usedBone;
-	float score;
-	float hitchance;
+};
+
+bool GetEyePosition( cl_entity_t *me, float out[3] )
+{
+	float viewOfs[3] = { 0.0f, 0.0f, 0.0f };
+	gEngfuncs.pEventAPI->EV_LocalPlayerViewheight( viewOfs );
+	for( int i = 0; i < 3; i++ )
+		out[i] = me->origin[i] + viewOfs[i];
+	return AimMath::IsFinite3( out );
+}
+
+bool IsValidTarget( cl_entity_t *me, cl_entity_t *ent, int maxClients, bool teamCheck )
+{
+	if( !ent || ent == me || ent->index == me->index || !ent->player )
+		return false;
+	if( ent->index < 1 || ent->index > maxClients || ent->index > MAX_PLAYERS )
+		return false;
+	if( ent->curstate.messagenum < me->curstate.messagenum )
+		return false;
+	if( ent->curstate.modelindex == 0 || ( ent->curstate.effects & EF_NODRAW ) )
+		return false;
+	if( ent->curstate.spectator || ent->curstate.solid == SOLID_NOT )
+		return false;
+	const extra_player_info_t &info = g_PlayerExtraInfo[ent->index];
+	if( info.dead )
+		return false;
+	if( teamCheck && MyTeamKnown( me ) )
+	{
+		if( info.teamnumber != TEAM_TERRORIST && info.teamnumber != TEAM_CT )
+			return false;
+		if( info.teamnumber == g_PlayerExtraInfo[me->index].teamnumber )
+			return false;
+	}
+	return true;
+}
+
+int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, const float *bonePoint, float pts[][3], int maxPts )
+{
+	static const float kHeights[] = { 0.88f, 0.78f, 0.68f, 0.55f, 0.42f, 0.28f, 0.12f };
+	const int nh = (int)( sizeof( kHeights ) / sizeof( kHeights[0] ) );
+
+	int count = 0;
+	if( bonePoint && maxPts > 0 )
+	{
+		pts[count][0] = bonePoint[0];
+		pts[count][1] = bonePoint[1];
+		pts[count][2] = bonePoint[2];
+		count++;
+		if( !multi )
+			return count;
+	}
+
+	float order[1 + 7];
+	int n = 0;
+	order[n++] = prefHeight;
+	if( multi )
+	{
+		bool used[7] = { false, false, false, false, false, false, false };
+		for( int k = 0; k < nh; k++ )
+		{
+			int bestJ = -1;
+			float bestD = 1000.0f;
+			for( int j = 0; j < nh; j++ )
+			{
+				if( used[j] )
+					continue;
+				const float d = kHeights[j] > prefHeight ? kHeights[j] - prefHeight : prefHeight - kHeights[j];
+				if( d < bestD )
+				{
+					bestD = d;
+					bestJ = j;
+				}
+			}
+			if( bestJ < 0 )
+				break;
+			used[bestJ] = true;
+			if( bestD >= 0.04f )
+				order[n++] = kHeights[bestJ];
+		}
+	}
+
+	for( int k = 0; k < n && count < maxPts; k++ )
+	{
+		pts[count][0] = ent->origin[0];
+		pts[count][1] = ent->origin[1];
+		pts[count][2] = ent->origin[2] + zMin + ( zMax - zMin ) * order[k];
+		count++;
+	}
+	if( multi )
+	{
+		float dx = ent->origin[0] - eye[0], dy = ent->origin[1] - eye[1];
+		const float len = std::sqrt( dx * dx + dy * dy );
+		if( len > 1.0f )
+		{
+			const float sx = dy / len * 7.0f, sy = -dx / len * 7.0f;
+			for( int side = -1; side <= 1; side += 2 )
+			{
+				for( int k = 0; k < n && count < maxPts; k++ )
+				{
+					pts[count][0] = ent->origin[0] + sx * side;
+					pts[count][1] = ent->origin[1] + sy * side;
+					pts[count][2] = ent->origin[2] + zMin + ( zMax - zMin ) * order[k];
+					count++;
+				}
+			}
+		}
+	}
+	return count;
+}
+
+void Reset()
+{
+	s.triggerOn = false;
+	g_triggerPhase = 0;
+	s.applied[0] = s.applied[1] = 0.0f;
+	s.velocity[0] = s.velocity[1] = 0.0f;
+	s.rcsLatched = false;
+	s.haveLast = false;
+	s.release = 0.0f;
+	s.target = 0;
+	s.lookScale = 1.0f;
+}
+
+struct Target
+{
+	int   index;
+	float error[2];
+	float errorDeg;
+	float distance;
 };
 
 bool GetEyePosition( cl_entity_t *me, float out[3] )
@@ -412,11 +478,7 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 		zMin = -zMax;
 	}
 
-	const float predDt = AimMath::Clamp( Cv( c_pred, 0.045f ), 0.0f, 0.12f );
-	float predOrigin[3];
-	PredictOrigin( ent, predDt, predOrigin );
-
-	float point[3] = { predOrigin[0], predOrigin[1], predOrigin[2] };
+	float point[3] = { ent->origin[0], ent->origin[1], ent->origin[2] };
 	if( !AimMath::IsFinite3( point ) )
 		return false;
 	const float dx = point[0] - eye[0], dy = point[1] - eye[1], dz = point[2] - eye[2];
@@ -427,45 +489,23 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 
 	const float chestBlend = AimMath::ChestBlend( punchDeg, out.distance,
 		Cv( c_near, 500.0f ), Cv( c_far, 1500.0f ) );
-	float head = AimMath::Clamp( Cv( c_height, 0.85f ), 0.0f, 1.0f );
-	float chest = AimMath::Clamp( Cv( c_chest, 0.70f ), 0.0f, 1.0f );
+	const float head = AimMath::Clamp( Cv( c_height, 0.85f ), 0.0f, 1.0f );
+	const float chest = AimMath::Clamp( Cv( c_chest, 0.70f ), 0.0f, 1.0f );
+	const float height = head + ( chest - head ) * chestBlend;
 
-	if( WeaponIsSniper() )
-	{
-		head = AimMath::Clamp( head + 0.08f, 0.0f, 1.0f );
-		chest = AimMath::Clamp( chest + 0.05f, 0.0f, 1.0f );
-	}
-	else if( WeaponIsPistol() )
-	{
-		head = AimMath::Clamp( head + 0.04f, 0.0f, 1.0f );
-	}
-
-	const float drop = AimMath::HeadDrop( Cv( c_head_drop, 1.5f ), chestBlend );
-	const float height = AimMath::Clamp( head + ( chest - head ) * chestBlend - drop / ( zMax - zMin ), 0.0f, 1.0f );
-
-float bone[3], chestBone[3];
+	float bone[3], chestBone[3];
 	const float now = gEngfuncs.GetClientTime();
 	const bool haveBone = Cv( c_usebones, 1.0f ) != 0.0f && GetHitboxPoint( ent->index, 0, now, bone );
-	if( haveBone )
+	if( haveBone && GetHitboxPoint( ent->index, 1, now, chestBone ) )
 	{
-		bone[0] += ent->curstate.velocity[0] * predDt;
-		bone[1] += ent->curstate.velocity[1] * predDt;
-		bone[2] += ent->curstate.velocity[2] * predDt;
-		if( GetHitboxPoint( ent->index, 1, now, chestBone ) )
-		{
-			chestBone[0] += ent->curstate.velocity[0] * predDt;
-			chestBone[1] += ent->curstate.velocity[1] * predDt;
-			chestBone[2] += ent->curstate.velocity[2] * predDt;
-			for( int i = 0; i < 3; i++ )
-				bone[i] += ( chestBone[i] - bone[i] ) * chestBlend;
-		}
-		bone[2] -= drop;
+		for( int i = 0; i < 3; i++ )
+			bone[i] += ( chestBone[i] - bone[i] ) * chestBlend;
 	}
 
 	float pts[kMaxPoints][3];
 	const bool needVisible = Cv( c_visible, 1.0f ) != 0.0f;
 	const int count = BuildAimPoints( ent, eye, height, zMin, zMax,
-		needVisible && Cv( c_multipoint, 1.0f ) != 0.0f, haveBone ? bone : nullptr, pts, kMaxPoints, predOrigin );
+		needVisible && Cv( c_multipoint, 1.0f ) != 0.0f, haveBone ? bone : nullptr, pts, kMaxPoints );
 
 	bool chosen = false;
 	for( int k = 0; k < count && !chosen; k++ )
@@ -486,35 +526,20 @@ float bone[3], chestBone[3];
 	if( !AimMath::DirectionToAngles( eye, point, angles ) )
 		return false;
 	out.index = ent->index;
-	out.usedBone = haveBone;
 	out.error[0] = AimMath::NormalizeAngle( angles[0] - gunAngles[0] );
 	out.error[1] = AimMath::NormalizeAngle( angles[1] - gunAngles[1] );
 	const float yawScaled = out.error[1] * std::cos( gunAngles[0] / AimMath::kRadToDeg );
 	out.errorDeg = std::sqrt( out.error[0] * out.error[0] + yawScaled * yawScaled );
 
-	float baseFov;
-	if( preAim )
-		baseFov = Cv( c_pre_fov, 12.0f );
-	else if( WeaponIsSniper() )
-		baseFov = Cv( c_fov_sniper, 5.5f );
-	else if( WeaponIsPistol() )
-		baseFov = Cv( c_fov_pistol, 7.5f );
-	else
-		baseFov = Cv( c_fov_rifle, 10.0f );
-
-	const float distScale = AimMath::Clamp( 700.0f / ( out.distance + 1.0f ), 0.55f, 1.85f );
-	const float cone = baseFov * distScale;
+	const float baseFov = preAim ? Cv( c_pre_fov, 12.0f ) : Cv( c_fov, 10.0f );
+	const float cone = baseFov * AimMath::Clamp( 600.0f / ( out.distance + 1.0f ), 0.5f, 2.0f );
 	if( out.errorDeg > cone )
 		return false;
 
-	out.hitchance = EstimateHitchance( out.errorDeg, out.distance, cone );
-	const bool headPrefer = out.usedBone || ( height > 0.78f );
-	out.score = DamageWeight( out.hitchance, out.distance, headPrefer )
-	          / ( 0.12f + out.errorDeg );
 	return true;
 }
 
-bool FindTarget( cl_entity_t *me, const float eye[3], const float gunAngles[3], float punchDeg, bool preAim, Target &best, bool shooting )
+bool FindTarget( cl_entity_t *me, const float eye[3], const float gunAngles[3], float punchDeg, bool preAim, Target &best )
 {
 	PlayerTraceScope traceScope( me );
 
@@ -534,18 +559,14 @@ bool FindTarget( cl_entity_t *me, const float eye[3], const float gunAngles[3], 
 			locked = t;
 			lockedFound = true;
 		}
-		if( !found || t.score > best.score )
+		if( !found || t.errorDeg < best.errorDeg )
 		{
 			best = t;
 			found = true;
 		}
 	}
-	if( lockedFound )
-	{
-		const float stickyMul = shooting ? 0.70f : 0.82f;
-		if( locked.score >= best.score * stickyMul || locked.errorDeg <= best.errorDeg + margin )
-			best = locked;
-	}
+	if( lockedFound && best.errorDeg >= locked.errorDeg - margin )
+		best = locked;
 	return found;
 }
 
@@ -578,7 +599,6 @@ void ApplyTriggerbot( usercmd_s *cmd )
 	if( Cv( c_triggerbot, 0.0f ) == 0.0f || !WeaponAllowsAssist() )
 	{
 		g_triggerPhase = 0;
-		s.triggerStart = 0.0f;
 		return;
 	}
 	cl_entity_t *me = gEngfuncs.GetLocalPlayer();
@@ -586,7 +606,6 @@ void ApplyTriggerbot( usercmd_s *cmd )
 	if( !me || !GetEyePosition( me, eye ) )
 	{
 		g_triggerPhase = 0;
-		s.triggerStart = 0.0f;
 		return;
 	}
 
@@ -595,38 +614,72 @@ void ApplyTriggerbot( usercmd_s *cmd )
 	if( !AimMath::IsFinite3( shot ) || !ShotHitsEnemy( me, eye, shot ) )
 	{
 		g_triggerPhase = 0;
-		s.triggerStart = 0.0f;
 		return;
 	}
-
-	if( s.lastHitchance < Cv( c_trig_hc, 0.55f ) )
-	{
-		g_triggerPhase = 0;
-		s.triggerStart = 0.0f;
-		return;
-	}
-
-	const float now = gEngfuncs.GetClientTime();
-	const float delay = AimMath::Clamp( Cv( c_trig_delay, 0.045f ), 0.0f, 0.25f );
-	if( g_triggerPhase == 0 )
-	{
-		s.triggerStart = now;
-		g_triggerPhase = 1;
-	}
-	if( now - s.triggerStart < delay )
-		return;
 
 	if( WeaponIsPistol() )
 	{
-		g_triggerPhase = 2;
-		cmd->buttons |= IN_ATTACK;
+		g_triggerPhase ^= 1;
+		if( g_triggerPhase )
+			cmd->buttons |= IN_ATTACK;
 	}
 	else
 	{
 		cmd->buttons |= IN_ATTACK;
 	}
 }
+} // namespace
 
+void AimAssist_Init()
+{
+	c_mode = CVAR_CREATE( "aim_mode", "0", FCVAR_ARCHIVE );
+	c_fov = CVAR_CREATE( "aim_fov", "10", FCVAR_ARCHIVE );
+	c_range = CVAR_CREATE( "aim_range", "0", FCVAR_ARCHIVE );
+	c_time = CVAR_CREATE( "aim_time", "0.10", FCVAR_ARCHIVE );
+	c_maxspeed = CVAR_CREATE( "aim_maxspeed", "120", FCVAR_ARCHIVE );
+	c_height = CVAR_CREATE( "aim_height", "0.85", FCVAR_ARCHIVE );
+	c_chest = CVAR_CREATE( "aim_chest", "0.70", FCVAR_ARCHIVE );
+	c_zone = CVAR_CREATE( "aim_zone", "1.0", FCVAR_ARCHIVE );
+	c_rcs = CVAR_CREATE( "aim_recoil", "1.0", FCVAR_ARCHIVE );
+	c_userspeed = CVAR_CREATE( "aim_user_speed", "90", FCVAR_ARCHIVE );
+	c_near = CVAR_CREATE( "aim_dist_near", "500", FCVAR_ARCHIVE );
+	c_far = CVAR_CREATE( "aim_dist_far", "1500", FCVAR_ARCHIVE );
+	c_pre = CVAR_CREATE( "aim_preaim", "1", FCVAR_ARCHIVE );
+	c_pre_range = CVAR_CREATE( "aim_preaim_range", "800", FCVAR_ARCHIVE );
+	c_pre_fov = CVAR_CREATE( "aim_preaim_fov", "12", FCVAR_ARCHIVE );
+	c_pre_time = CVAR_CREATE( "aim_preaim_time", "0.35", FCVAR_ARCHIVE );
+	c_pre_speed = CVAR_CREATE( "aim_preaim_speed", "12", FCVAR_ARCHIVE );
+	c_pre_zone = CVAR_CREATE( "aim_preaim_zone", "0.4", FCVAR_ARCHIVE );
+	c_teamcheck = CVAR_CREATE( "aim_teamcheck", "1", FCVAR_ARCHIVE );
+	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
+	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
+	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.6", FCVAR_ARCHIVE );
+	c_usebones = CVAR_CREATE( "aim_usebones", "1", FCVAR_ARCHIVE );
+	c_multipoint = CVAR_CREATE( "aim_multipoint", "1", FCVAR_ARCHIVE );
+	c_weaponfilter = CVAR_CREATE( "aim_weaponfilter", "1", FCVAR_ARCHIVE );
+	c_sniper = CVAR_CREATE( "aim_sniper", "1", FCVAR_ARCHIVE );
+	c_lock = CVAR_CREATE( "aim_lock", "1", FCVAR_ARCHIVE );
+	c_lock_margin = CVAR_CREATE( "aim_lock_margin", "3", FCVAR_ARCHIVE );
+	c_triggerbot = CVAR_CREATE( "aim_triggerbot", "0", FCVAR_ARCHIVE );
+	c_esp = CVAR_CREATE( "esp", "0", FCVAR_ARCHIVE );
+	c_esp_name = CVAR_CREATE( "esp_name", "1", FCVAR_ARCHIVE );
+	c_esp_dist = CVAR_CREATE( "esp_dist", "1", FCVAR_ARCHIVE );
+	c_esp_team = CVAR_CREATE( "esp_team", "0", FCVAR_ARCHIVE );
+	c_esp_range = CVAR_CREATE( "esp_range", "0", FCVAR_ARCHIVE );
+	c_debug = CVAR_CREATE( "aim_debug", "0", FCVAR_ARCHIVE );
+}
+
+void AimAssist_SetPunch( const float *punchangle )
+{
+	for( int i = 0; i < 3; i++ )
+	{
+		const float v = punchangle ? punchangle[i] : 0.0f;
+		s.punch[i] = std::isfinite( v ) ? AimMath::Clamp( v, -45.0f, 45.0f ) : 0.0f;
+	}
+}
+
+namespace
+{
 void ApplyAim( float frametime, int active, usercmd_s *cmd )
 {
 	s.lookScale = 1.0f;
@@ -659,32 +712,14 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 	float eye[3];
 	const bool haveEye = GetEyePosition( me, eye );
 
-	const float now = gEngfuncs.GetClientTime();
-	if( shooting )
-	{
-		if( now - s.lastAttackTime > 0.35f )
-			s.shotsFired = 0;
-		s.shotsFired++;
-		s.lastAttackTime = now;
-	}
-	else if( now - s.lastAttackTime > 0.4f )
-	{
-		s.shotsFired = 0;
-	}
-
 	if( shooting && s.target )
 		s.rcsLatched = true;
 	else if( !shooting && punchDeg < 0.05f )
 		s.rcsLatched = false;
-
-	const float rcsScale = s.rcsLatched ? AimMath::Clamp( Cv( c_rcs, 1.0f ), 0.0f, 1.5f ) : 0.0f;
-	const bool rifle = !WeaponIsPistol() && !WeaponIsSniper() && WeaponAllowsAssist();
-	const float extraScale = AimMath::Clamp( Cv( c_rcs_extra, 0.55f ), 0.0f, 1.2f );
-	const float extraP = ExtraRCSPitch( s.shotsFired, rifle ) * rcsScale * extraScale;
-
+	const float rcs = s.rcsLatched ? AimMath::Clamp( Cv( c_rcs, 1.0f ), 0.0f, 1.0f ) : 0.0f;
 	for( int i = 0; i < 2; i++ )
 	{
-		const float want = s.punch[i] * rcsScale + ( i == 0 ? extraP : 0.0f );
+		const float want = s.punch[i] * rcs;
 		view[i] -= want - s.applied[i];
 		s.applied[i] = want;
 	}
@@ -695,15 +730,11 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 	const bool wanted = WeaponAllowsAssist() && ( shooting || Cv( c_pre, 1.0f ) != 0.0f );
 
 	Target target;
-	const bool found = wanted && haveEye && FindTarget( me, eye, gun, punchDeg, preAim, target, shooting );
+	const bool found = wanted && haveEye && FindTarget( me, eye, gun, punchDeg, preAim, target );
 	if( !found || target.index != s.target || preAim != s.wasPreAim )
 		s.velocity[0] = s.velocity[1] = 0.0f;
 	s.target = found ? target.index : 0;
 	s.wasPreAim = preAim;
-	if( found )
-		s.lastHitchance = target.hitchance;
-	else
-		s.lastHitchance = 0.0f;
 
 	const float userSpeed = std::sqrt( userPitch * userPitch + userYaw * userYaw ) / frametime;
 	float taken = AimMath::Clamp( userSpeed / AimMath::Clamp( Cv( c_userspeed, 90.0f ), 1.0f, 2000.0f ), 0.0f, 1.0f );
@@ -713,12 +744,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 
 	if( found )
 	{
-		const float coneForFriction = preAim ? Cv( c_pre_fov, 12.0f ) : Cv( c_fov, 10.0f );
-		s.lookScale = AimMath::FrictionKeep( target.errorDeg, coneForFriction, Cv( c_friction_min, 0.35f ) );
-		if( Cv( c_friction, 1.0f ) == 0.0f )
-			s.lookScale = 1.0f;
-
-		const float zoneSize = preAim ? Cv( c_pre_zone, 1.0f ) : Cv( c_zone, 1.0f );
+		const float zoneSize = preAim ? Cv( c_pre_zone, 0.4f ) : Cv( c_zone, 1.0f );
 		const float zone = AimMath::AngularRadius( kHeadRadius, target.distance ) * AimMath::Clamp( zoneSize, 0.0f, 5.0f );
 		const float smoothTime = preAim ? Cv( c_pre_time, 0.35f ) : Cv( c_time, 0.10f );
 		const float speedCap = preAim ? Cv( c_pre_speed, 12.0f ) : Cv( c_maxspeed, 120.0f );
@@ -731,24 +757,13 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 			float step = AimMath::SpringStep( target.error[i] * weight, s.velocity[i], smoothTime, frametime );
 			view[i] += AimMath::Clamp( step, -maxStep, maxStep );
 		}
+
+		if( Cv( c_friction, 0.0f ) != 0.0f && target.errorDeg < zone * 3.0f )
+			s.lookScale = AimMath::Clamp( Cv( c_friction_min, 0.6f ), 0.1f, 1.0f );
 	}
 
 	view[0] = AimMath::Clamp( view[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
 	view[1] = AimMath::NormalizeAngle( view[1] );
-
-	if( found && Cv( c_debug, 0.0f ) >= 2.0f && ( cmd->buttons & IN_ATTACK ) )
-	{
-		const float shotTime = gEngfuncs.GetClientTime();
-		if( shotTime - g_lastShotReport >= 0.1f )
-		{
-			g_lastShotReport = shotTime;
-			char text[192];
-			snprintf( text, sizeof( text ), "aim shot: dist %d punch %+.2f hc %.2f score %.2f head=%s\n",
-				(int)target.distance, s.punch[0], target.hitchance, target.score,
-				target.usedBone ? "bone" : "hull" );
-			gEngfuncs.pfnConsolePrint( text );
-		}
-	}
 	s.lastOut[0] = view[0];
 	s.lastOut[1] = view[1];
 	s.haveLast = true;
@@ -759,62 +774,6 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 }
 
 } // namespace
-
-void AimAssist_Init()
-{
-	c_mode = CVAR_CREATE( "aim_mode", "0", FCVAR_ARCHIVE );
-	c_fov = CVAR_CREATE( "aim_fov", "10", FCVAR_ARCHIVE );
-	c_range = CVAR_CREATE( "aim_range", "0", FCVAR_ARCHIVE );
-	c_time = CVAR_CREATE( "aim_time", "0.10", FCVAR_ARCHIVE );
-	c_maxspeed = CVAR_CREATE( "aim_maxspeed", "120", FCVAR_ARCHIVE );
-	c_height = CVAR_CREATE( "aim_height", "0.85", FCVAR_ARCHIVE );
-	c_chest = CVAR_CREATE( "aim_chest", "0.70", FCVAR_ARCHIVE );
-	c_zone = CVAR_CREATE( "aim_zone", "1.0", FCVAR_ARCHIVE );
-	c_rcs = CVAR_CREATE( "aim_recoil", "1.0", FCVAR_ARCHIVE );
-	c_userspeed = CVAR_CREATE( "aim_user_speed", "90", FCVAR_ARCHIVE );
-	c_near = CVAR_CREATE( "aim_dist_near", "500", FCVAR_ARCHIVE );
-	c_far = CVAR_CREATE( "aim_dist_far", "1500", FCVAR_ARCHIVE );
-	c_pre = CVAR_CREATE( "aim_preaim", "1", FCVAR_ARCHIVE );
-	c_pre_range = CVAR_CREATE( "aim_pre_range", "800", FCVAR_ARCHIVE );
-	c_pre_fov = CVAR_CREATE( "aim_pre_fov", "12", FCVAR_ARCHIVE );
-	c_pre_time = CVAR_CREATE( "aim_pre_time", "0.35", FCVAR_ARCHIVE );
-	c_pre_speed = CVAR_CREATE( "aim_pre_speed", "12", FCVAR_ARCHIVE );
-	c_pre_zone = CVAR_CREATE( "aim_pre_zone", "1.0", FCVAR_ARCHIVE );
-	c_teamcheck = CVAR_CREATE( "aim_teamcheck", "1", FCVAR_ARCHIVE );
-	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
-	c_friction = CVAR_CREATE( "aim_friction", "1", FCVAR_ARCHIVE );
-	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.35", FCVAR_ARCHIVE );
-	c_usebones = CVAR_CREATE( "aim_usebones", "1", FCVAR_ARCHIVE );
-	c_multipoint = CVAR_CREATE( "aim_multipoint", "1", FCVAR_ARCHIVE );
-	c_weaponfilter = CVAR_CREATE( "aim_weaponfilter", "1", FCVAR_ARCHIVE );
-	c_sniper = CVAR_CREATE( "aim_sniper", "1", FCVAR_ARCHIVE );
-	c_lock = CVAR_CREATE( "aim_lock", "1", FCVAR_ARCHIVE );
-	c_lock_margin = CVAR_CREATE( "aim_lock_margin", "3", FCVAR_ARCHIVE );
-	c_head_drop = CVAR_CREATE( "aim_head_drop", "1.5", FCVAR_ARCHIVE );
-	c_triggerbot = CVAR_CREATE( "aim_triggerbot", "0", FCVAR_ARCHIVE );
-	c_esp = CVAR_CREATE( "aim_esp", "0", FCVAR_ARCHIVE );
-	c_esp_name = CVAR_CREATE( "aim_esp_name", "1", FCVAR_ARCHIVE );
-	c_esp_dist = CVAR_CREATE( "aim_esp_dist", "1", FCVAR_ARCHIVE );
-	c_esp_team = CVAR_CREATE( "aim_esp_team", "0", FCVAR_ARCHIVE );
-	c_esp_range = CVAR_CREATE( "aim_esp_range", "0", FCVAR_ARCHIVE );
-	c_debug = CVAR_CREATE( "aim_debug", "0", FCVAR_ARCHIVE );
-	c_pred = CVAR_CREATE( "aim_pred", "0.045", FCVAR_ARCHIVE );
-	c_trig_delay = CVAR_CREATE( "aim_trig_delay", "0.045", FCVAR_ARCHIVE );
-	c_trig_hc = CVAR_CREATE( "aim_trig_hc", "0.55", FCVAR_ARCHIVE );
-	c_fov_sniper = CVAR_CREATE( "aim_fov_sniper", "5.5", FCVAR_ARCHIVE );
-	c_fov_pistol = CVAR_CREATE( "aim_fov_pistol", "7.5", FCVAR_ARCHIVE );
-	c_fov_rifle = CVAR_CREATE( "aim_fov_rifle", "10", FCVAR_ARCHIVE );
-	c_rcs_extra = CVAR_CREATE( "aim_rcs_extra", "0.55", FCVAR_ARCHIVE );
-}
-
-void AimAssist_SetPunch( const float *punchangle )
-{
-	for( int i = 0; i < 3; i++ )
-	{
-		const float v = punchangle ? punchangle[i] : 0.0f;
-		s.punch[i] = std::isfinite( v ) ? AimMath::Clamp( v, -45.0f, 45.0f ) : 0.0f;
-	}
-}
 
 void AimAssist_PostCreateMove( float frametime, int active, usercmd_s *cmd )
 {
@@ -840,62 +799,83 @@ float AimAssist_LookScale()
 
 void AimAssist_SetWeapon( const char *classname )
 {
-	if( !classname )
+	if( !classname || classname[0] == '\0' || std::strlen( classname ) >= sizeof( g_weaponName ) )
 	{
 		g_weaponName[0] = '\0';
 		return;
 	}
-	std::strncpy( g_weaponName, classname, sizeof( g_weaponName ) - 1 );
-	g_weaponName[sizeof( g_weaponName ) - 1] = '\0';
+	if( Cv( c_debug, 0.0f ) != 0.0f && std::strcmp( classname, g_weaponName ) != 0 )
+	{
+		char text[128];
+		snprintf( text, sizeof( text ), "aim: weapon %s (%s)\n", classname, NameInList( classname, kNonGunNames, kNonGunCount ) ? "not a gun" : "gun" );
+		gEngfuncs.pfnConsolePrint( text );
+	}
+	snprintf( g_weaponName, sizeof( g_weaponName ), "%s", classname );
 }
 
 void AimAssist_CaptureHitboxes( int entIndex, const void *studioHeader, const float *boneTransform )
 {
 	if( entIndex < 1 || entIndex > MAX_PLAYERS || !studioHeader || !boneTransform )
 		return;
+	if( !HitGroupsConfigured() )
+	{
+		WarnOnce( g_warnedHitgroup, "aim_bone: hitgroup ids are not configured (see kHitGroup* in aim_assist.cpp), using hull points\n" );
+		return;
+	}
+
 	const studiohdr_t *hdr = (const studiohdr_t *)studioHeader;
-	if( !hdr || hdr->numhitboxes <= 0 )
+	if( hdr->numhitboxes <= 0 || hdr->numhitboxes > kMaxHitboxes || hdr->hitboxindex <= 0 )
+		return;
+	if( hdr->numbones <= 0 || hdr->numbones > MAXSTUDIOBONES )
 		return;
 
-	mstudiobbox_t *hitboxes = (mstudiobbox_t *)( (byte *)hdr + hdr->hitboxindex );
-	HitboxSnapshot &hs = g_hitboxes[entIndex];
-	hs.time = gEngfuncs.GetClientTime();
-	hs.valid[0] = hs.valid[1] = hs.valid[2] = false;
+	const mstudiobbox_t *boxes = (const mstudiobbox_t *)( (const unsigned char *)hdr + hdr->hitboxindex );
 
-	for( int i = 0; i < hdr->numhitboxes && i < kMaxHitboxes; i++ )
+	HitboxSnapshot snap;
+	std::memset( &snap, 0, sizeof( snap ) );
+	bool any = false;
+	for( int i = 0; i < hdr->numhitboxes; i++ )
 	{
-		const int hg = hitboxes[i].group;
+		const mstudiobbox_t &b = boxes[i];
 		int slot = -1;
-		if( hg == kHitGroupHead )
+		if( b.group == kHitGroupHead )
 			slot = 0;
-		else if( hg == kHitGroupChest )
+		else if( b.group == kHitGroupChest )
 			slot = 1;
-		else if( hg == kHitGroupStomach )
+		else if( b.group == kHitGroupStomach )
 			slot = 2;
-		if( slot < 0 || hs.valid[slot] )
+		if( slot < 0 || snap.valid[slot] )
+			continue;
+		if( b.bone < 0 || b.bone >= hdr->numbones )
 			continue;
 
-		const int bone = hitboxes[i].bone;
-		if( bone < 0 || bone >= hdr->numbones )
+		const float cx = ( b.bbmin[0] + b.bbmax[0] ) * 0.5f;
+		const float cy = ( b.bbmin[1] + b.bbmax[1] ) * 0.5f;
+		const float cz = ( b.bbmin[2] + b.bbmax[2] ) * 0.5f;
+		const float *m = boneTransform + b.bone * 12;
+		float w[3];
+		for( int r = 0; r < 3; r++ )
+			w[r] = m[r * 4 + 0] * cx + m[r * 4 + 1] * cy + m[r * 4 + 2] * cz + m[r * 4 + 3];
+		if( !AimMath::IsFinite3( w ) )
 			continue;
-		const float *m = boneTransform + bone * 12;
-		float center[3] = {
-			( hitboxes[i].bbmin[0] + hitboxes[i].bbmax[0] ) * 0.5f,
-			( hitboxes[i].bbmin[1] + hitboxes[i].bbmax[1] ) * 0.5f,
-			( hitboxes[i].bbmin[2] + hitboxes[i].bbmax[2] ) * 0.5f
-		};
-		hs.pos[slot][0] = m[0] * center[0] + m[1] * center[1] + m[2] * center[2] + m[3];
-		hs.pos[slot][1] = m[4] * center[0] + m[5] * center[1] + m[6] * center[2] + m[7];
-		hs.pos[slot][2] = m[8] * center[0] + m[9] * center[1] + m[10] * center[2] + m[11];
-		if( AimMath::IsFinite3( hs.pos[slot] ) )
-			hs.valid[slot] = true;
+
+		snap.pos[slot][0] = w[0];
+		snap.pos[slot][1] = w[1];
+		snap.pos[slot][2] = w[2];
+		snap.valid[slot] = true;
+		any = true;
 	}
+	if( !any )
+		return;
+
+	snap.time = gEngfuncs.GetClientTime();
+	g_hitboxes[entIndex] = snap;
 	g_everCaptured = true;
 }
 
 void AimAssist_DrawESP()
 {
-	if( Cv( c_esp, 0.0f ) == 0.0f )
+	if( Cv( c_esp, 0.0f ) == 0.0f || CL_IsDead() )
 		return;
 	cl_entity_t *me = gEngfuncs.GetLocalPlayer();
 	if( !me || me->index < 1 || me->index > MAX_PLAYERS )
@@ -906,17 +886,21 @@ void AimAssist_DrawESP()
 
 	const int maxClients = gEngfuncs.GetMaxClients();
 	const int myTeam = g_PlayerExtraInfo[me->index].teamnumber;
-	const bool myTeamKnown = MyTeamKnown( me );
 	const bool showTeam = Cv( c_esp_team, 0.0f ) != 0.0f;
 	const bool showName = Cv( c_esp_name, 1.0f ) != 0.0f;
 	const bool showDist = Cv( c_esp_dist, 1.0f ) != 0.0f;
 	const float range = Cv( c_esp_range, 0.0f );
 	const int thick = ScreenHeight >= 900 ? 2 : 1;
+	const bool myTeamKnown = MyTeamKnown( me );
 
-	for( int i = 1; i <= maxClients && i <= MAX_PLAYERS; i++ )
+	PlayerTraceScope traceScope( me );
+
+	for( int i = 1; i < kMaxScanEntities && i <= maxClients && i <= MAX_PLAYERS; i++ )
 	{
 		cl_entity_t *ent = gEngfuncs.GetEntityByIndex( i );
-		if( !ent || !ent->player || ent->index == me->index )
+		if( !ent )
+			break;
+		if( ent == me || ent->index == me->index || !ent->player )
 			continue;
 		if( ent->curstate.messagenum < me->curstate.messagenum )
 			continue;
@@ -926,7 +910,6 @@ void AimAssist_DrawESP()
 			continue;
 		if( g_PlayerExtraInfo[ent->index].dead )
 			continue;
-
 		const int team = g_PlayerExtraInfo[ent->index].teamnumber;
 		if( myTeamKnown && team != TEAM_TERRORIST && team != TEAM_CT )
 			continue;
