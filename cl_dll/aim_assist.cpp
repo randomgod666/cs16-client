@@ -72,6 +72,7 @@ cvar_t *c_teamcheck;
 cvar_t *c_visible;
 cvar_t *c_friction;
 cvar_t *c_friction_min;
+cvar_t *c_head_drop;
 cvar_t *c_usebones;
 cvar_t *c_multipoint;
 cvar_t *c_weaponfilter;
@@ -169,6 +170,14 @@ bool HitGroupsConfigured()
 	return kHitGroupHead != kUnsetId && kHitGroupChest != kUnsetId && kHitGroupStomach != kUnsetId;
 }
 
+struct HitboxSnapshot
+{
+	float time;
+	bool valid[3];
+	float pos[3][3];
+};
+HitboxSnapshot g_hitboxes[MAX_PLAYERS + 1];
+
 bool GetHitboxPoint( int entIndex, int slot, float now, float out[3] )
 {
 	if( entIndex < 1 || entIndex > MAX_PLAYERS || slot < 0 || slot > 2 )
@@ -187,144 +196,8 @@ bool GetHitboxPoint( int entIndex, int slot, float now, float out[3] )
 	return true;
 }
 
-struct HitboxSnapshot
-{
-	float time;
-	bool valid[3];
-	float pos[3][3];
-};
-HitboxSnapshot g_hitboxes[MAX_PLAYERS + 1];
 bool g_everCaptured = false;
 bool g_warnedHitgroup = false;
-
-int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, const float *bonePoint, float pts[][3], int maxPts )
-{
-	static const float kHeights[] = { 0.88f, 0.78f, 0.68f, 0.55f, 0.42f, 0.28f, 0.12f };
-	const int nh = (int)( sizeof( kHeights ) / sizeof( kHeights[0] ) );
-
-	int count = 0;
-	if( bonePoint && maxPts > 0 )
-	{
-		pts[count][0] = bonePoint[0];
-		pts[count][1] = bonePoint[1];
-		pts[count][2] = bonePoint[2];
-		count++;
-		if( !multi )
-			return count;
-	}
-
-	float order[1 + 7];
-	int n = 0;
-	order[n++] = prefHeight;
-	if( multi )
-	{
-		bool used[7] = { false, false, false, false, false, false, false };
-		for( int k = 0; k < nh; k++ )
-		{
-			int bestJ = -1;
-			float bestD = 1000.0f;
-			for( int j = 0; j < nh; j++ )
-			{
-				if( used[j] )
-					continue;
-				const float d = kHeights[j] > prefHeight ? kHeights[j] - prefHeight : prefHeight - kHeights[j];
-				if( d < bestD )
-				{
-					bestD = d;
-					bestJ = j;
-				}
-			}
-			if( bestJ < 0 )
-				break;
-			used[bestJ] = true;
-			if( bestD >= 0.04f )
-				order[n++] = kHeights[bestJ];
-		}
-	}
-
-	for( int k = 0; k < n && count < maxPts; k++ )
-	{
-		pts[count][0] = ent->origin[0];
-		pts[count][1] = ent->origin[1];
-		pts[count][2] = ent->origin[2] + zMin + ( zMax - zMin ) * order[k];
-		count++;
-	}
-	if( multi )
-	{
-		float dx = ent->origin[0] - eye[0], dy = ent->origin[1] - eye[1];
-		const float len = std::sqrt( dx * dx + dy * dy );
-		if( len > 1.0f )
-		{
-			const float sx = dy / len * 7.0f, sy = -dx / len * 7.0f;
-			for( int side = -1; side <= 1; side += 2 )
-			{
-				for( int k = 0; k < n && count < maxPts; k++ )
-				{
-					pts[count][0] = ent->origin[0] + sx * side;
-					pts[count][1] = ent->origin[1] + sy * side;
-					pts[count][2] = ent->origin[2] + zMin + ( zMax - zMin ) * order[k];
-					count++;
-				}
-			}
-		}
-	}
-	return count;
-}
-
-void Reset()
-{
-	s.triggerOn = false;
-	g_triggerPhase = 0;
-	s.applied[0] = s.applied[1] = 0.0f;
-	s.velocity[0] = s.velocity[1] = 0.0f;
-	s.rcsLatched = false;
-	s.haveLast = false;
-	s.release = 0.0f;
-	s.target = 0;
-	s.lookScale = 1.0f;
-}
-
-struct Target
-{
-	int   index;
-	float error[2];
-	float errorDeg;
-	float distance;
-};
-
-bool GetEyePosition( cl_entity_t *me, float out[3] )
-{
-	float viewOfs[3] = { 0.0f, 0.0f, 0.0f };
-	gEngfuncs.pEventAPI->EV_LocalPlayerViewheight( viewOfs );
-	for( int i = 0; i < 3; i++ )
-		out[i] = me->origin[i] + viewOfs[i];
-	return AimMath::IsFinite3( out );
-}
-
-bool IsValidTarget( cl_entity_t *me, cl_entity_t *ent, int maxClients, bool teamCheck )
-{
-	if( !ent || ent == me || ent->index == me->index || !ent->player )
-		return false;
-	if( ent->index < 1 || ent->index > maxClients || ent->index > MAX_PLAYERS )
-		return false;
-	if( ent->curstate.messagenum < me->curstate.messagenum )
-		return false;
-	if( ent->curstate.modelindex == 0 || ( ent->curstate.effects & EF_NODRAW ) )
-		return false;
-	if( ent->curstate.spectator || ent->curstate.solid == SOLID_NOT )
-		return false;
-	const extra_player_info_t &info = g_PlayerExtraInfo[ent->index];
-	if( info.dead )
-		return false;
-	if( teamCheck && MyTeamKnown( me ) )
-	{
-		if( info.teamnumber != TEAM_TERRORIST && info.teamnumber != TEAM_CT )
-			return false;
-		if( info.teamnumber == g_PlayerExtraInfo[me->index].teamnumber )
-			return false;
-	}
-	return true;
-}
 
 int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, const float *bonePoint, float pts[][3], int maxPts )
 {
@@ -517,6 +390,12 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 		point[0] = pts[k][0];
 		point[1] = pts[k][1];
 		point[2] = pts[k][2];
+		if( !preAim )
+		{
+			// Head drop: bullets land high while recoil is only partly cancelled, so aim lower.
+			const float leftover = 1.0f - AimMath::Clamp( Cv( c_rcs, 1.0f ), 0.0f, 1.0f );
+			point[2] -= Cv( c_head_drop, 0.0f ) * leftover * AimMath::Clamp( punchDeg / 3.0f, 0.0f, 1.0f );
+		}
 		chosen = true;
 	}
 	if( !chosen )
@@ -654,6 +533,7 @@ void AimAssist_Init()
 	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
 	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
 	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.6", FCVAR_ARCHIVE );
+	c_head_drop = CVAR_CREATE( "aim_head_drop", "0", FCVAR_ARCHIVE );
 	c_usebones = CVAR_CREATE( "aim_usebones", "1", FCVAR_ARCHIVE );
 	c_multipoint = CVAR_CREATE( "aim_multipoint", "1", FCVAR_ARCHIVE );
 	c_weaponfilter = CVAR_CREATE( "aim_weaponfilter", "1", FCVAR_ARCHIVE );
@@ -762,7 +642,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 			s.lookScale = AimMath::Clamp( Cv( c_friction_min, 0.6f ), 0.1f, 1.0f );
 	}
 
-	view[0] = AimMath::Clamp( view[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
+	view[0] = AimMath::Clamp( view[0], -AimMath::kMaxPitch, AimMath::kMaxPitch, AimMath::kMaxPitch );
 	view[1] = AimMath::NormalizeAngle( view[1] );
 	s.lastOut[0] = view[0];
 	s.lastOut[1] = view[1];
