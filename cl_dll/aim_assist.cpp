@@ -86,6 +86,24 @@ cvar_t *c_debug;
 int g_triggerPhase = 0;
 char g_weaponName[48] = "";
 
+// Cache last-known player state so ESP keeps drawing when server PVS stops
+// sending updates (entity only "exists" client-side while in PVS / recently seen).
+struct EspCacheEntry
+{
+	float origin[3];
+	float mins[2]; // z min/max only; we store zMin, zMax
+	float zMin;
+	float zMax;
+	int usehull;
+	int team;
+	int modelindex;
+	bool valid;
+	bool wasAlive;
+	float lastUpdate; // cl.time when last seen with fresh messagenum
+};
+EspCacheEntry g_espCache[MAX_PLAYERS + 1];
+const float kEspCacheMaxAge = 8.0f; // seconds to keep drawing after leaving PVS
+
 void WarnOnce( bool &flag, const char *msg )
 {
 	if( flag )
@@ -301,6 +319,48 @@ bool GetEyePosition( cl_entity_t *me, float out[3] )
 	for( int i = 0; i < 3; i++ )
 		out[i] = me->origin[i] + viewOfs[i];
 	return AimMath::IsFinite3( out );
+}
+
+void UpdateEspCache( cl_entity_t *me )
+{
+	if( !me )
+		return;
+	const float now = gEngfuncs.GetClientTime();
+	const int maxClients = gEngfuncs.GetMaxClients();
+	for( int i = 1; i <= maxClients && i <= MAX_PLAYERS; i++ )
+	{
+		cl_entity_t *ent = gEngfuncs.GetEntityByIndex( i );
+		if( !ent || !ent->player || ent == me || ent->index == me->index )
+			continue;
+		// Fresh network update this frame (still in PVS / being sent)
+		if( ent->curstate.messagenum >= me->curstate.messagenum
+			&& ent->curstate.modelindex != 0
+			&& !( ent->curstate.effects & EF_NODRAW )
+			&& !ent->curstate.spectator
+			&& ent->curstate.solid != SOLID_NOT
+			&& !g_PlayerExtraInfo[ent->index].dead )
+		{
+			EspCacheEntry &c = g_espCache[i];
+			c.origin[0] = ent->origin[0];
+			c.origin[1] = ent->origin[1];
+			c.origin[2] = ent->origin[2];
+			float zMin = ent->curstate.mins[2], zMax = ent->curstate.maxs[2];
+			if( !std::isfinite( zMin ) || !std::isfinite( zMax ) || zMax - zMin < 1.0f )
+			{
+				const bool ducking = ent->curstate.usehull == 1;
+				zMin = ducking ? kDuckMinZ : kStandMinZ;
+				zMax = ducking ? kDuckMaxZ : kStandMaxZ;
+			}
+			c.zMin = zMin;
+			c.zMax = zMax;
+			c.usehull = ent->curstate.usehull;
+			c.team = g_PlayerExtraInfo[ent->index].teamnumber;
+			c.modelindex = ent->curstate.modelindex;
+			c.valid = true;
+			c.wasAlive = true;
+			c.lastUpdate = now;
+		}
+	}
 }
 
 bool IsValidTarget( cl_entity_t *me, cl_entity_t *ent, int maxClients, bool teamCheck )
@@ -642,7 +702,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 			s.lookScale = AimMath::Clamp( Cv( c_friction_min, 0.6f ), 0.1f, 1.0f );
 	}
 
-	view[0] = AimMath::Clamp( view[0], -AimMath::kMaxPitch, AimMath::kMaxPitch, AimMath::kMaxPitch );
+	view[0] = AimMath::Clamp( view[0], -AimMath::kMaxPitch, AimMath::kMaxPitch );
 	view[1] = AimMath::NormalizeAngle( view[1] );
 	s.lastOut[0] = view[0];
 	s.lastOut[1] = view[1];
@@ -764,6 +824,9 @@ void AimAssist_DrawESP()
 	if( !GetEyePosition( me, eye ) )
 		return;
 
+	// Keep last-known positions for players that left our PVS
+	UpdateEspCache( me );
+
 	const int maxClients = gEngfuncs.GetMaxClients();
 	const int myTeam = g_PlayerExtraInfo[me->index].teamnumber;
 	const bool showTeam = Cv( c_esp_team, 0.0f ) != 0.0f;
@@ -772,44 +835,85 @@ void AimAssist_DrawESP()
 	const float range = Cv( c_esp_range, 0.0f );
 	const int thick = ScreenHeight >= 900 ? 2 : 1;
 	const bool myTeamKnown = MyTeamKnown( me );
+	const float now = gEngfuncs.GetClientTime();
 
 	PlayerTraceScope traceScope( me );
 
 	for( int i = 1; i < kMaxScanEntities && i <= maxClients && i <= MAX_PLAYERS; i++ )
 	{
+		if( i == me->index )
+			continue;
+
 		cl_entity_t *ent = gEngfuncs.GetEntityByIndex( i );
-		if( !ent )
-			break;
-		if( ent == me || ent->index == me->index || !ent->player )
+		EspCacheEntry &cache = g_espCache[i];
+
+		float origin[3];
+		float zMin, zMax;
+		int team;
+		bool fromCache = false;
+		bool aliveFresh = false;
+
+		// Prefer live entity data when the server is still sending it
+		if( ent && ent->player
+			&& ent->curstate.messagenum >= me->curstate.messagenum
+			&& ent->curstate.modelindex != 0
+			&& !( ent->curstate.effects & EF_NODRAW )
+			&& !ent->curstate.spectator
+			&& ent->curstate.solid != SOLID_NOT
+			&& !g_PlayerExtraInfo[i].dead )
+		{
+			origin[0] = ent->origin[0];
+			origin[1] = ent->origin[1];
+			origin[2] = ent->origin[2];
+			zMin = ent->curstate.mins[2];
+			zMax = ent->curstate.maxs[2];
+			if( !std::isfinite( zMin ) || !std::isfinite( zMax ) || zMax - zMin < 1.0f )
+			{
+				const bool ducking = ent->curstate.usehull == 1;
+				zMin = ducking ? kDuckMinZ : kStandMinZ;
+				zMax = ducking ? kDuckMaxZ : kStandMaxZ;
+			}
+			team = g_PlayerExtraInfo[i].teamnumber;
+			aliveFresh = true;
+		}
+		else if( cache.valid && cache.wasAlive && ( now - cache.lastUpdate ) <= kEspCacheMaxAge )
+		{
+			// Entity no longer in PVS / not being networked — use last known
+			origin[0] = cache.origin[0];
+			origin[1] = cache.origin[1];
+			origin[2] = cache.origin[2];
+			zMin = cache.zMin;
+			zMax = cache.zMax;
+			team = cache.team;
+			fromCache = true;
+		}
+		else
+		{
+			// Stale or never seen
+			if( cache.valid && ( now - cache.lastUpdate ) > kEspCacheMaxAge )
+				cache.valid = false;
 			continue;
-		if( ent->curstate.messagenum < me->curstate.messagenum )
+		}
+
+		// If playerinfo says dead, drop the cache entry
+		if( g_PlayerExtraInfo[i].dead )
+		{
+			cache.valid = false;
 			continue;
-		if( ent->curstate.modelindex == 0 || ( ent->curstate.effects & EF_NODRAW ) )
-			continue;
-		if( ent->curstate.spectator || ent->curstate.solid == SOLID_NOT )
-			continue;
-		if( g_PlayerExtraInfo[ent->index].dead )
-			continue;
-		const int team = g_PlayerExtraInfo[ent->index].teamnumber;
+		}
+
 		if( myTeamKnown && team != TEAM_TERRORIST && team != TEAM_CT )
 			continue;
 		const bool mate = myTeamKnown && team == myTeam;
 		if( mate && !showTeam )
 			continue;
 
-		float zMin = ent->curstate.mins[2], zMax = ent->curstate.maxs[2];
-		if( !std::isfinite( zMin ) || !std::isfinite( zMax ) || zMax - zMin < 1.0f )
-		{
-			const bool ducking = ent->curstate.usehull == 1;
-			zMin = ducking ? kDuckMinZ : kStandMinZ;
-			zMax = ducking ? kDuckMaxZ : kStandMaxZ;
-		}
-		float top[3] = { ent->origin[0], ent->origin[1], ent->origin[2] + zMax };
-		float bot[3] = { ent->origin[0], ent->origin[1], ent->origin[2] + zMin };
+		float top[3] = { origin[0], origin[1], origin[2] + zMax };
+		float bot[3] = { origin[0], origin[1], origin[2] + zMin };
 		if( !AimMath::IsFinite3( top ) )
 			continue;
 
-		const float dx = ent->origin[0] - eye[0], dy = ent->origin[1] - eye[1], dz = ent->origin[2] - eye[2];
+		const float dx = origin[0] - eye[0], dy = origin[1] - eye[1], dz = origin[2] - eye[2];
 		const float dist = std::sqrt( dx * dx + dy * dy + dz * dz );
 		if( range > 0.0f && dist > range )
 			continue;
@@ -832,14 +936,16 @@ void AimAssist_DrawESP()
 		{
 			r = 60; g = 140; b = 255;
 		}
-		else
+		else if( !fromCache )
 		{
-			float mid[3] = { ent->origin[0], ent->origin[1], ent->origin[2] + ( zMin + zMax ) * 0.5f };
-			if( IsVisible( eye, mid, ent->index ) )
+			// Only do LOS check when we have a live entity (trace needs index)
+			float mid[3] = { origin[0], origin[1], origin[2] + ( zMin + zMax ) * 0.5f };
+			if( IsVisible( eye, mid, i ) )
 			{
 				r = 255; g = 220; b = 40;
 			}
 		}
+		// fromCache = behind wall / out of PVS → keep red (occluded style)
 
 		FillRGBA( x0, y0, bw, thick, r, g, b, 255 );
 		FillRGBA( x0, y0 + bh - thick, bw, thick, r, g, b, 255 );
@@ -849,7 +955,7 @@ void AimAssist_DrawESP()
 		if( showName || showDist )
 		{
 			char text[96];
-			const char *name = g_PlayerInfoList[ent->index].name;
+			const char *name = g_PlayerInfoList[i].name;
 			if( !name )
 				name = "";
 			if( showName && showDist )
