@@ -107,7 +107,8 @@ void WarnOnce( bool &flag, const char *msg )
 {
 	if( flag )
 		return;
-	flag = true;gEngfuncs.pfnConsolePrint( msg );
+	flag = true;
+	gEngfuncs.pfnConsolePrint( msg );
 }
 
 struct State
@@ -434,7 +435,8 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 		Cv( c_near, 500.0f ), Cv( c_far, 1500.0f ) );
 	const float head = AimMath::Clamp( Cv( c_height, 0.85f ), 0.0f, 1.0f );
 	const float chest = AimMath::Clamp( Cv( c_chest, 0.70f ), 0.0f, 1.0f );
-	const float height = head + ( chest - head ) * chestBlend;float bone[3], chestBone[3];
+	const float height = head + ( chest - head ) * chestBlend;
+	float bone[3], chestBone[3];
 	const float now = gEngfuncs.GetClientTime();
 	const bool haveBone = Cv( c_usebones, 1.0f ) != 0.0f && GetHitboxPoint( ent->index, 0, now, bone );
 	if( haveBone && GetHitboxPoint( ent->index, 1, now, chestBone ) )
