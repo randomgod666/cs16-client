@@ -40,9 +40,6 @@ const int kHitGroupStomach = 3;
 const char *const kNonGunNames[] = { "weapon_knife", "weapon_c4", "weapon_hegrenade", "weapon_smokegrenade", "weapon_flashbang" };
 const int kNonGunCount = (int)( sizeof( kNonGunNames ) / sizeof( kNonGunNames[0] ) );
 
-const char *const kPistolNames[] = { "weapon_p228", "weapon_glock18", "weapon_usp", "weapon_elite", "weapon_fiveseven", "weapon_deagle" };
-const int kPistolCount = (int)( sizeof( kPistolNames ) / sizeof( kPistolNames[0] ) );
-
 const char *const kSniperNames[] = { "weapon_scout", "weapon_awp", "weapon_sg550", "weapon_g3sg1" };
 const int kSniperCount = (int)( sizeof( kSniperNames ) / sizeof( kSniperNames[0] ) );
 
@@ -73,6 +70,7 @@ cvar_t *c_visible;
 cvar_t *c_friction;
 cvar_t *c_friction_min;
 cvar_t *c_head_drop;
+cvar_t *c_predict;
 cvar_t *c_usebones;
 cvar_t *c_multipoint;
 cvar_t *c_weaponfilter;
@@ -80,13 +78,26 @@ cvar_t *c_sniper;
 cvar_t *c_lock;
 cvar_t *c_lock_margin;
 cvar_t *c_triggerbot;
+cvar_t *c_trig_delay;
+cvar_t *c_trig_jitter;
 cvar_t *c_esp, *c_esp_name, *c_esp_dist, *c_esp_team, *c_esp_range;
 cvar_t *c_debug;
 
 int g_triggerPhase = 0;
+int g_trigTarget = 0;
+float g_trigStartTime = 0.0f;
+float g_trigDelay = 0.12f;
 char g_weaponName[48] = "";
 
-// Cache + velocity so ESP can keep moving after PVS drop (anti-wh servers).
+float TrigJitter()
+{
+	static unsigned int st = 0x9E3779B9u;
+	st ^= st << 13;
+	st ^= st >> 17;
+	st ^= st << 5;
+	return (float)( st & 0xFFFF ) / 32767.5f - 1.0f;
+}
+
 struct EspCacheEntry
 {
 	float origin[3];
@@ -101,7 +112,7 @@ struct EspCacheEntry
 	float lastUpdate;
 };
 EspCacheEntry g_espCache[MAX_PLAYERS + 1];
-const float kEspCacheMaxAge = 3.0f; // shorter = less drift; raise if you want longer ghost
+const float kEspCacheMaxAge = 3.0f;
 
 void WarnOnce( bool &flag, const char *msg )
 {
@@ -165,11 +176,6 @@ bool NameInList( const char *name, const char *const *list, int count )
 	return false;
 }
 
-bool WeaponIsPistol()
-{
-	return g_weaponName[0] != '\0' && NameInList( g_weaponName, kPistolNames, kPistolCount );
-}
-
 bool WeaponIsSniper()
 {
 	return g_weaponName[0] != '\0' && NameInList( g_weaponName, kSniperNames, kSniperCount );
@@ -217,7 +223,8 @@ bool g_everCaptured = false;
 bool g_warnedHitgroup = false;
 
 int BuildAimPoints( const cl_entity_t *ent, const float eye[3], float prefHeight, float zMin, float zMax, bool multi, const float *bonePoint, float pts[][3], int maxPts )
-{static const float kHeights[] = { 0.88f, 0.78f, 0.68f, 0.55f, 0.42f, 0.28f, 0.12f };
+{
+	static const float kHeights[] = { 0.88f, 0.78f, 0.68f, 0.55f, 0.42f, 0.28f, 0.12f };
 	const int nh = (int)( sizeof( kHeights ) / sizeof( kHeights[0] ) );
 
 	int count = 0;
@@ -293,6 +300,8 @@ void Reset()
 {
 	s.triggerOn = false;
 	g_triggerPhase = 0;
+	g_trigTarget = 0;
+	g_trigStartTime = 0.0f;
 	s.applied[0] = s.applied[1] = 0.0f;
 	s.velocity[0] = s.velocity[1] = 0.0f;
 	s.rcsLatched = false;
@@ -326,7 +335,8 @@ void UpdateEspCache( cl_entity_t *me )
 	const float now = gEngfuncs.GetClientTime();
 	const int maxClients = gEngfuncs.GetMaxClients();
 	for( int i = 1; i <= maxClients && i <= MAX_PLAYERS; i++ )
-	{cl_entity_t *ent = gEngfuncs.GetEntityByIndex( i );
+	{
+		cl_entity_t *ent = gEngfuncs.GetEntityByIndex( i );
 		if( !ent || !ent->player || ent == me || ent->index == me->index )
 			continue;
 		if( ent->curstate.messagenum >= me->curstate.messagenum
@@ -337,7 +347,6 @@ void UpdateEspCache( cl_entity_t *me )
 			&& !g_PlayerExtraInfo[ent->index].dead )
 		{
 			EspCacheEntry &c = g_espCache[i];
-			// velocity from delta origin if we already had a sample
 			if( c.valid && ( now - c.lastUpdate ) > 0.0f && ( now - c.lastUpdate ) < 0.5f )
 			{
 				const float dt = now - c.lastUpdate;
@@ -347,7 +356,6 @@ void UpdateEspCache( cl_entity_t *me )
 			}
 			else
 			{
-				// fall back to networked velocity when present
 				c.velocity[0] = ent->curstate.velocity[0];
 				c.velocity[1] = ent->curstate.velocity[1];
 				c.velocity[2] = ent->curstate.velocity[2];
@@ -409,11 +417,51 @@ bool IsVisible( const float eye[3], const float point[3], int targetIndex )
 	return tr.fraction >= 1.0f || gEngfuncs.pEventAPI->EV_IndexFromTrace( &tr ) == targetIndex;
 }
 
+struct PredictTrack
+{
+	float origin[3];
+	float vel[2];
+	float time;
+	bool valid;
+};
+PredictTrack g_predict[MAX_PLAYERS + 1];
+const float kPredictMaxSpeed = 320.0f;
+
+void PredictUpdate( const cl_entity_t *ent, float now )
+{
+	if( ent->index < 1 || ent->index > MAX_PLAYERS )
+		return;
+	PredictTrack &t = g_predict[ent->index];
+	const float dt = now - t.time;
+	if( t.valid && dt > 0.001f && dt < 0.25f )
+	{
+		const float vx = ( ent->origin[0] - t.origin[0] ) / dt;
+		const float vy = ( ent->origin[1] - t.origin[1] ) / dt;
+		t.vel[0] += ( vx - t.vel[0] ) * 0.5f;
+		t.vel[1] += ( vy - t.vel[1] ) * 0.5f;
+	}
+	else if( !t.valid || dt >= 0.25f || dt < 0.0f )
+	{
+		t.vel[0] = t.vel[1] = 0.0f;
+	}
+	else
+	{
+		return;
+	}
+	t.origin[0] = ent->origin[0];
+	t.origin[1] = ent->origin[1];
+	t.origin[2] = ent->origin[2];
+	t.time = now;
+	t.valid = true;
+}
+
 bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], const float gunAngles[3],
 	float punchDeg, bool preAim, Target &out )
 {
 	if( !IsValidTarget( me, ent, gEngfuncs.GetMaxClients(), Cv( c_teamcheck, 1.0f ) != 0.0f ) )
 		return false;
+
+	PredictUpdate( ent, gEngfuncs.GetClientTime() );
 
 	float zMin = ent->curstate.mins[2], zMax = ent->curstate.maxs[2];
 	if( !std::isfinite( zMin ) || !std::isfinite( zMax ) || zMax - zMin < 1.0f )
@@ -460,9 +508,25 @@ bool EvaluateEntity( cl_entity_t *me, cl_entity_t *ent, const float eye[3], cons
 		point[0] = pts[k][0];
 		point[1] = pts[k][1];
 		point[2] = pts[k][2];
+		if( Cv( c_predict, 0.0f ) > 0.0f && ent->index >= 1 && ent->index <= MAX_PLAYERS )
+		{
+			const PredictTrack &t = g_predict[ent->index];
+			if( t.valid && now - t.time < 0.25f )
+			{
+				const float lead = AimMath::Clamp( Cv( c_predict, 0.0f ), 0.0f, 0.3f );
+				float vx = t.vel[0], vy = t.vel[1];
+				const float sp = std::sqrt( vx * vx + vy * vy );
+				if( sp > kPredictMaxSpeed )
+				{
+					vx *= kPredictMaxSpeed / sp;
+					vy *= kPredictMaxSpeed / sp;
+				}
+				point[0] += vx * lead;
+				point[1] += vy * lead;
+			}
+		}
 		if( !preAim )
 		{
-			// Head drop: bullets land high while recoil is only partly cancelled, so aim lower.
 			const float leftover = 1.0f - AimMath::Clamp( Cv( c_rcs, 1.0f ), 0.0f, 1.0f );
 			point[2] -= Cv( c_head_drop, 0.0f ) * leftover * AimMath::Clamp( punchDeg / 3.0f, 0.0f, 1.0f );
 		}
@@ -519,7 +583,7 @@ bool FindTarget( cl_entity_t *me, const float eye[3], const float gunAngles[3], 
 	return found;
 }
 
-bool ShotHitsEnemy( cl_entity_t *me, const float eye[3], const float shotAngles[3] )
+int ShotHitsEnemy( cl_entity_t *me, const float eye[3], const float shotAngles[3] )
 {
 	const float range = Cv( c_range, 0.0f );
 	const float reach = range > 0.0f ? range : kTriggerReach;
@@ -527,26 +591,31 @@ bool ShotHitsEnemy( cl_entity_t *me, const float eye[3], const float shotAngles[
 	AimMath::AngleToForward( shotAngles, fwd );
 	float end[3] = { eye[0] + fwd[0] * reach, eye[1] + fwd[1] * reach, eye[2] + fwd[2] * reach };
 	if( !AimMath::IsFinite3( end ) )
-		return false;
+		return 0;
 
 	pmtrace_t tr;
 	PlayerTraceScope traceScope( me );
 	gEngfuncs.pEventAPI->EV_SetTraceHull( 2 );
 	gEngfuncs.pEventAPI->EV_PlayerTrace( const_cast<float *>( eye ), end, PM_STUDIO_BOX, -1, &tr );
 	if( tr.fraction >= 1.0f )
-		return false;
+		return 0;
 
 	const int maxClients = gEngfuncs.GetMaxClients();
 	const int idx = gEngfuncs.pEventAPI->EV_IndexFromTrace( &tr );
 	if( idx < 1 || idx > maxClients )
-		return false;
-	return IsValidTarget( me, gEngfuncs.GetEntityByIndex( idx ), maxClients, Cv( c_teamcheck, 1.0f ) != 0.0f );
+		return 0;
+	if( !IsValidTarget( me, gEngfuncs.GetEntityByIndex( idx ), maxClients, Cv( c_teamcheck, 1.0f ) != 0.0f ) )
+		return 0;
+	return idx;
 }
 
 void ApplyTriggerbot( usercmd_s *cmd )
-{if( Cv( c_triggerbot, 0.0f ) == 0.0f || !WeaponAllowsAssist() )
+{
+	if( Cv( c_triggerbot, 0.0f ) == 0.0f || !WeaponAllowsAssist() )
 	{
 		g_triggerPhase = 0;
+		g_trigTarget = 0;
+		g_trigStartTime = 0.0f;
 		return;
 	}
 	cl_entity_t *me = gEngfuncs.GetLocalPlayer();
@@ -554,27 +623,40 @@ void ApplyTriggerbot( usercmd_s *cmd )
 	if( !me || !GetEyePosition( me, eye ) )
 	{
 		g_triggerPhase = 0;
+		g_trigTarget = 0;
+		g_trigStartTime = 0.0f;
 		return;
 	}
 
 	const float *cmdAngles = (const float *)cmd->viewangles;
 	const float shot[3] = { cmdAngles[0] + s.punch[0], AimMath::NormalizeAngle( cmdAngles[1] + s.punch[1] ), 0.0f };
-	if( !AimMath::IsFinite3( shot ) || !ShotHitsEnemy( me, eye, shot ) )
+	const int hitIdx = AimMath::IsFinite3( shot ) ? ShotHitsEnemy( me, eye, shot ) : 0;
+	if( hitIdx <= 0 )
+	{
+		g_triggerPhase = 0;
+		g_trigTarget = 0;
+		g_trigStartTime = 0.0f;
+		return;
+	}
+
+	const float now = gEngfuncs.GetClientTime();
+	if( hitIdx != g_trigTarget )
+	{
+		g_trigTarget = hitIdx;
+		g_trigStartTime = now;
+		const float base = AimMath::Clamp( Cv( c_trig_delay, 0.12f ), 0.04f, 0.4f );
+		const float jit = AimMath::Clamp( Cv( c_trig_jitter, 0.02f ), 0.0f, 0.08f );
+		g_trigDelay = AimMath::Clamp( base + TrigJitter() * jit, 0.04f, 0.45f );
+	}
+
+	if( now - g_trigStartTime < g_trigDelay )
 	{
 		g_triggerPhase = 0;
 		return;
 	}
 
-	if( WeaponIsPistol() )
-	{
-		g_triggerPhase ^= 1;
-		if( g_triggerPhase )
-			cmd->buttons |= IN_ATTACK;
-	}
-	else
-	{
-		cmd->buttons |= IN_ATTACK;
-	}
+	cmd->buttons |= IN_ATTACK;
+	g_triggerPhase = 1;
 }
 } // namespace
 
@@ -602,6 +684,7 @@ void AimAssist_Init()
 	c_visible = CVAR_CREATE( "aim_visible", "1", FCVAR_ARCHIVE );
 	c_friction = CVAR_CREATE( "aim_friction", "0", FCVAR_ARCHIVE );
 	c_friction_min = CVAR_CREATE( "aim_friction_min", "0.6", FCVAR_ARCHIVE );
+	c_predict = CVAR_CREATE( "aim_predict", "0", FCVAR_ARCHIVE );
 	c_head_drop = CVAR_CREATE( "aim_head_drop", "0", FCVAR_ARCHIVE );
 	c_usebones = CVAR_CREATE( "aim_usebones", "1", FCVAR_ARCHIVE );
 	c_multipoint = CVAR_CREATE( "aim_multipoint", "1", FCVAR_ARCHIVE );
@@ -610,6 +693,8 @@ void AimAssist_Init()
 	c_lock = CVAR_CREATE( "aim_lock", "1", FCVAR_ARCHIVE );
 	c_lock_margin = CVAR_CREATE( "aim_lock_margin", "3", FCVAR_ARCHIVE );
 	c_triggerbot = CVAR_CREATE( "aim_triggerbot", "0", FCVAR_ARCHIVE );
+	c_trig_delay = CVAR_CREATE( "aim_trig_delay", "0.12", FCVAR_ARCHIVE );
+	c_trig_jitter = CVAR_CREATE( "aim_trig_jitter", "0.02", FCVAR_ARCHIVE );
 	c_esp = CVAR_CREATE( "esp", "0", FCVAR_ARCHIVE );
 	c_esp_name = CVAR_CREATE( "esp_name", "1", FCVAR_ARCHIVE );
 	c_esp_dist = CVAR_CREATE( "esp_dist", "1", FCVAR_ARCHIVE );
@@ -652,7 +737,9 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 	{
 		userPitch = AimMath::NormalizeAngle( view[0] - s.lastOut[0] );
 		userYaw = AimMath::NormalizeAngle( view[1] - s.lastOut[1] );
-	}const bool shooting = ( cmd->buttons & IN_ATTACK ) != 0 || s.triggerOn
+	}
+
+	const bool shooting = ( cmd->buttons & IN_ATTACK ) != 0 || s.triggerOn
 		|| ( Cv( c_sniper, 1.0f ) != 0.0f && WeaponIsSniper() );
 	const float punchDeg = std::sqrt( s.punch[0] * s.punch[0] + s.punch[1] * s.punch[1] );
 
@@ -678,7 +765,7 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 
 	Target target;
 	const bool found = wanted && haveEye && FindTarget( me, eye, gun, punchDeg, preAim, target );
-	if( !found || target.index != s.target || preAim != s.wasPreAim )
+	if( !found || target.index != s.target )
 		s.velocity[0] = s.velocity[1] = 0.0f;
 	s.target = found ? target.index : 0;
 	s.wasPreAim = preAim;
@@ -719,7 +806,6 @@ void ApplyAim( float frametime, int active, usercmd_s *cmd )
 	cmd->viewangles[1] = view[1];
 	gEngfuncs.SetViewAngles( view );
 }
-
 } // namespace
 
 void AimAssist_PostCreateMove( float frametime, int active, usercmd_s *cmd )
@@ -732,6 +818,8 @@ void AimAssist_PostCreateMove( float frametime, int active, usercmd_s *cmd )
 	{
 		s.triggerOn = false;
 		g_triggerPhase = 0;
+		g_trigTarget = 0;
+		g_trigStartTime = 0.0f;
 		return;
 	}
 	const bool held = ( cmd->buttons & IN_ATTACK ) != 0;
@@ -761,7 +849,8 @@ void AimAssist_SetWeapon( const char *classname )
 }
 
 void AimAssist_CaptureHitboxes( int entIndex, const void *studioHeader, const float *boneTransform )
-{if( entIndex < 1 || entIndex > MAX_PLAYERS || !studioHeader || !boneTransform )
+{
+	if( entIndex < 1 || entIndex > MAX_PLAYERS || !studioHeader || !boneTransform )
 		return;
 	if( !HitGroupsConfigured() )
 	{
@@ -844,7 +933,7 @@ void AimAssist_DrawESP()
 
 	PlayerTraceScope traceScope( me );
 
-	for( int i = 1; i <= maxClients && i <= MAX_PLAYERS; i++ )
+	for( int i = 1; i < kMaxScanEntities && i <= maxClients && i <= MAX_PLAYERS; i++ )
 	{
 		if( i == me->index )
 			continue;
@@ -870,7 +959,8 @@ void AimAssist_DrawESP()
 			origin[2] = ent->origin[2];
 			zMin = ent->curstate.mins[2];
 			zMax = ent->curstate.maxs[2];
-			if( !std::isfinite( zMin ) || !std::isfinite( zMax ) || zMax - zMin < 1.0f ){
+			if( !std::isfinite( zMin ) || !std::isfinite( zMax ) || zMax - zMin < 1.0f )
+			{
 				const bool ducking = ent->curstate.usehull == 1;
 				zMin = ducking ? kDuckMinZ : kStandMinZ;
 				zMax = ducking ? kDuckMaxZ : kStandMaxZ;
@@ -879,7 +969,6 @@ void AimAssist_DrawESP()
 		}
 		else if( cache.valid && cache.wasAlive && ( now - cache.lastUpdate ) <= kEspCacheMaxAge )
 		{
-			// Extrapolate from last known pos + velocity (closer in time = more accurate)
 			const float dt = now - cache.lastUpdate;
 			origin[0] = cache.origin[0] + cache.velocity[0] * dt;
 			origin[1] = cache.origin[1] + cache.velocity[1] * dt;
@@ -944,7 +1033,6 @@ void AimAssist_DrawESP()
 				r = 255; g = 220; b = 40;
 			}
 		}
-		// fromCache: red (predicted / occluded)
 
 		FillRGBA( x0, y0, bw, thick, r, g, b, 255 );
 		FillRGBA( x0, y0 + bh - thick, bw, thick, r, g, b, 255 );
