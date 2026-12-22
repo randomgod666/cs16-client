@@ -141,7 +141,7 @@ public:
 		gEngfuncs.pEventAPI->EV_PushPMStates();
 		gEngfuncs.pEventAPI->EV_SetSolidPlayers( me ? me->index - 1 : -1 );
 	}
-	\~PlayerTraceScope()
+	~PlayerTraceScope()
 	{
 		gEngfuncs.pEventAPI->EV_PopPMStates();
 	}
