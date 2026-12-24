@@ -28,6 +28,9 @@
 #include "vgui_parser.h"
 #include "com_weapons.h"
 #include "aim_assist.h"
+#include "pmtrace.h"
+#include "pm_defs.h"
+#include "event_api.h"
 
 extern int g_weaponselect;
 extern cl_enginefunc_t gEngfuncs;
@@ -667,6 +670,7 @@ if active == 1 then we are 1) not playing back demos ( where our commands are ig
 ================
 */
 static cvar_t *cl_autostop = nullptr;
+static cvar_t *cl_bhop = nullptr;
 void DLLEXPORT CL_CreateMove ( float frametime, struct usercmd_s *cmd, int active )
 {	
 	float spd;
@@ -754,8 +758,25 @@ void DLLEXPORT CL_CreateMove ( float frametime, struct usercmd_s *cmd, int activ
 	cmd->buttons = CL_ButtonBits( 1 );
 
 	// If they're in a modal dialog, ignore the attack button.
-	if ( GetClientVoice()->IsInSquelchMode() )
+		if ( GetClientVoice()->IsInSquelchMode() )
 		cmd->buttons &= ~IN_ATTACK;
+
+	// Auto bhop: while jump is held, only press jump when standing on the ground.
+	if ( active && cl_bhop && cl_bhop->value != 0.0f && ( in_jump.state & 1 ) && !CL_IsDead() && !g_iUser1 )
+	{
+		cl_entity_t *bhMe = gEngfuncs.GetLocalPlayer();
+		if ( bhMe )
+		{
+			pmtrace_t bhTr;
+			float bhStart[3] = { bhMe->origin[0], bhMe->origin[1], bhMe->origin[2] };
+			float bhEnd[3] = { bhMe->origin[0], bhMe->origin[1], bhMe->origin[2] - 2.0f };
+			gEngfuncs.pEventAPI->EV_SetTraceHull( ( cmd->buttons & IN_DUCK ) ? 1 : 0 );
+			gEngfuncs.pEventAPI->EV_PlayerTrace( bhStart, bhEnd, PM_NORMAL, -1, &bhTr );
+			const bool bhGround = bhTr.fraction < 1.0f && !bhTr.startsolid && bhTr.plane.normal[2] >= 0.7f;
+			if ( !bhGround )
+				cmd->buttons &= ~IN_JUMP;
+		}
+	}
 
 		// Auto-stop: while firing, stop sending movement so the player slows down
 	// and the shot uses standing accuracy. Toggle with the cl_autostop cvar.
@@ -1057,7 +1078,8 @@ cl_zerostop = gEngfuncs.pfnRegisterVariable( "cl_zerostop", "0", FCVAR_ARCHIVE )
 
 	cl_vsmoothing       = gEngfuncs.pfnRegisterVariable ( "cl_vsmoothing", "0.05", FCVAR_ARCHIVE );
     cl_autostop			= gEngfuncs.pfnRegisterVariable ( "cl_autostop", "1", FCVAR_ARCHIVE );
-
+	cl_bhop				= gEngfuncs.pfnRegisterVariable ( "cl_bhop", "0", FCVAR_ARCHIVE );
+	
 	m_pitch			    = gEngfuncs.pfnRegisterVariable ( "m_pitch","0.022", FCVAR_ARCHIVE );
 	m_yaw				= gEngfuncs.pfnRegisterVariable ( "m_yaw","0.022", FCVAR_ARCHIVE );
 	m_forward			= gEngfuncs.pfnRegisterVariable ( "m_forward","1", FCVAR_ARCHIVE );
